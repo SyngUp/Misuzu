@@ -79,8 +79,8 @@ misuzu decrypt album.tpl sample.bin -o out.bin -v
 
 标签推导需要设备密钥材料，而库内没有任何默认身份：所有产出或校验标签的命令都必须
 给 `--identity FILE`，`build_template()` 必须给 `identity=`。如果各项材料是分开的，
-仍可用 `--android-id`、`--device-id`、`--cert`、`--cert-oid` 逐个传入。
-JSON 的键是 `android_id`、`device_id`，以及 `cert_oid` 或指向 DER 证书的 `cert_path`。
+仍可用 `--key1-salt`、`--device-id`、`--cert`、`--cert-oid` 逐个传入。
+JSON 的键是 `key1_salt`、`device_id`，以及 `cert_oid` 或指向 DER 证书的 `cert_path`。
 
 ## arena 推导
 

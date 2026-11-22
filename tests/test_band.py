@@ -14,7 +14,7 @@ def synthetic_key(seed=7):
 
 
 IDENTITY = DeviceIdentity(
-    android_id=bytes.fromhex("0011223344556677"),
+    key1_salt=bytes.fromhex("0011223344556677"),
     device_id=b"TESTSERIAL000001",
     cert_part2=bytes(range(20)),
 )

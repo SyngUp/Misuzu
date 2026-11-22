@@ -12,7 +12,7 @@ from misuzu import Arena, ContentKey, DeviceIdentity, build_template, derive_tag
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 IDENTITY_DATA = {
-    "android_id": "0011223344556677",
+    "key1_salt": "0011223344556677",
     "device_id": "TESTSERIAL000001",
     "cert_oid": "000102030405060708090a0b0c0d0e0f10111213",
 }

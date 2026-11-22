@@ -5,7 +5,7 @@
     python3 examples/demo.py probe.key --identity identity.json --sample sample.bin
 
 The arena is derived from the content key unless --arena points at an existing
-one. The device identity comes from --identity (a JSON file holding android_id,
+one. The device identity comes from --identity (a JSON file holding key1_salt,
 device_id and cert_oid) or from the MISUZU_IDENTITY environment variable.
 """
 

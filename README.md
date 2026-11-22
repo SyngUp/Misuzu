@@ -75,8 +75,8 @@ misuzu decrypt album.tpl sample.bin -o out.bin -v
 Tag derivation needs device key material, and there is no built-in default:
 every command that produces or checks a tag takes `--identity FILE`, and
 `build_template()` takes `identity=`. If you hold the pieces separately, the
-individual `--android-id`, `--device-id`, `--cert` and `--cert-oid` flags still
-work. The JSON keys are `android_id`, `device_id` and either `cert_oid` or a
+individual `--key1-salt`, `--device-id`, `--cert` and `--cert-oid` flags still
+work. The JSON keys are `key1_salt`, `device_id` and either `cert_oid` or a
 `cert_path` to a DER certificate.
 
 ## Arena derivation

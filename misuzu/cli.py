@@ -25,9 +25,9 @@ def _identity_args(parser: argparse.ArgumentParser, suppress: bool = False) -> N
         "--identity",
         default=default,
         metavar="FILE",
-        help="JSON file with android_id / device_id / cert_oid",
+        help="JSON file with key1_salt / device_id / cert_oid",
     )
-    parser.add_argument("--android-id", default=default, help="8-byte hex Android ID")
+    parser.add_argument("--key1-salt", default=default, help="8-byte KEY1 salt, bytes 16..23 of the KEY1 SHA-1 input (16 hex chars)")
     parser.add_argument("--device-id", default=default, help="device_infos string (8..80 bytes)")
     parser.add_argument("--cert", default=default, help="FairPlay leaf certificate (DER)")
     parser.add_argument("--cert-oid", default=default, help="20-byte hex cert OID payload")
@@ -41,8 +41,8 @@ def _identity_from(a) -> DeviceIdentity:
     raw_oid = getattr(a, "cert_oid", None)
     cert = getattr(a, "cert", None)
     missing = []
-    if not getattr(a, "android_id", None):
-        missing.append("--android-id")
+    if not getattr(a, "key1_salt", None):
+        missing.append("--key1-salt")
     if not getattr(a, "device_id", None):
         missing.append("--device-id")
     if not (raw_oid or cert):
@@ -53,7 +53,7 @@ def _identity_from(a) -> DeviceIdentity:
             "(no built-in default)" % ", ".join(missing)
         )
     return DeviceIdentity.load(
-        android_id=a.android_id,
+        key1_salt=a.key1_salt,
         device_id=a.device_id,
         cert_part2=bytes.fromhex(raw_oid) if raw_oid else None,
         cert_path=cert,

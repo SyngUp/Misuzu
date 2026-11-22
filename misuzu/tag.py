@@ -3,7 +3,7 @@
 The chain:
 
     SHA1_1 = SHA1(tail1 || cert_oid_part2)                  # 20 B
-    KEY1   = SHA1(SEC16 || android_id_8B || SHA1_1)[0:16]    # 16 B
+    KEY1   = SHA1(SEC16 || key1_salt_8B || SHA1_1)[0:16]    # 16 B
     p1     = AES-128-CBC-Dec(KEY1,  IV1,  body[0:448])       # 28 blocks
     key3   = AES-128-CBC-Dec(p1[432:448], IV2A, p1[0:16])    # 1 block
     plain  = AES-128-CBC-Dec(key3,  IV2B, p1[16:432])        # 26 blocks
@@ -53,16 +53,22 @@ FAIRPLAY_CERT_OID_DER = bytes.fromhex("060b2a864886f76364060d0103")
 
 @dataclass(frozen=True)
 class DeviceIdentity:
-    """The three pieces of device key material the unwrap chain needs."""
+    """The three pieces of key material the unwrap chain needs.
 
-    android_id: bytes
+    ``key1_salt`` is the 8-byte salt at bytes 16..23 of the KEY1
+    SHA-1 input. In libCoreLSKD.so it is a build-time constant (eight
+    xor-immediate instructions in .text at 0x228c85..0x228ec2), not a value
+    read from Settings.Secure.ANDROID_ID.
+    """
+
+    key1_salt: bytes
     device_id: bytes
     cert_part2: bytes
 
     def __post_init__(self) -> None:
-        if len(self.android_id) != 8:
+        if len(self.key1_salt) != 8:
             raise TagError(
-                "android_id must decode to 8 bytes, got %d" % len(self.android_id)
+                "key1_salt must decode to 8 bytes, got %d" % len(self.key1_salt)
             )
         if not 8 <= len(self.device_id) <= 80:
             raise TagError(
@@ -76,7 +82,7 @@ class DeviceIdentity:
     @classmethod
     def load(
         cls,
-        android_id=None,
+        key1_salt=None,
         device_id=None,
         cert_part2=None,
         cert_path=None,
@@ -84,7 +90,7 @@ class DeviceIdentity:
         """Build an identity from explicit, caller-supplied device material.
 
         Nothing here has a default: the package intentionally carries no
-        built-in device identity.  A borrowed or guessed android_id or
+        built-in device identity.  A borrowed or guessed key1_salt or
         certificate payload still produces a well-formed tag, just the wrong
         one, so every piece has to come from the device under test.
         """
@@ -94,17 +100,18 @@ class DeviceIdentity:
                 "pass DeviceIdentity.load(device_id=...), or a whole identity "
                 "with DeviceIdentity.from_json(path)"
             )
-        if android_id is None:
-            raise TagError("android_id is required (8-byte hex Android ID)")
+        if key1_salt is None:
+            raise TagError("key1_salt is required (16 hex characters: bytes 16..23 of the "
+                "KEY1 SHA-1 input)")
         if cert_part2 is None and cert_path is None:
             raise TagError(
                 "certificate material is required: pass cert_part2 (20 bytes) "
                 "or cert_path (a DER certificate carrying the FairPlay extension)"
             )
-        if isinstance(android_id, str):
-            aid = bytes.fromhex(android_id.strip())
+        if isinstance(key1_salt, str):
+            aid = bytes.fromhex(key1_salt.strip())
         else:
-            aid = bytes(android_id)
+            aid = bytes(key1_salt)
         if isinstance(device_id, str):
             dev = device_id.encode("ascii")
         else:
@@ -113,13 +120,13 @@ class DeviceIdentity:
             oid = bytes(cert_part2)
         else:
             oid = extract_cert_oid(cert_path)
-        return cls(android_id=aid, device_id=dev, cert_part2=oid)
+        return cls(key1_salt=aid, device_id=dev, cert_part2=oid)
 
     @classmethod
     def from_json(cls, source) -> "DeviceIdentity":
         """Load an identity from a JSON file, or from an already-parsed mapping.
 
-        Accepted keys are android_id (hex), device_id (text) and either
+        Accepted keys are key1_salt (hex), device_id (text) and either
         cert_oid (hex, optionally named cert_part2) or cert (a path to a DER
         certificate, resolved relative to the JSON file).
         """
@@ -138,7 +145,7 @@ class DeviceIdentity:
         cert_path = os.path.join(base, cert) if cert else None
         over = data.get("cert_oid", data.get("cert_part2"))
         return cls.load(
-            android_id=data.get("android_id"),
+            key1_salt=data.get("key1_salt"),
             device_id=data.get("device_id"),
             cert_part2=bytes.fromhex(over) if isinstance(over, str) else over,
             cert_path=cert_path,
@@ -147,7 +154,7 @@ class DeviceIdentity:
     def to_json(self) -> dict:
         """The identity as a JSON-ready mapping (see from_json)."""
         return {
-            "android_id": self.android_id.hex(),
+            "key1_salt": self.key1_salt.hex(),
             "device_id": self.device_id.decode("ascii", "replace"),
             "cert_oid": self.cert_part2.hex(),
         }
@@ -186,7 +193,7 @@ def derive_key1(identity: DeviceIdentity, tail1: bytes | None = None) -> bytes:
     if tail1 is None:
         tail1 = prf.derive_tail1(identity.device_id)
     sha1_1 = hashlib.sha1(tail1 + identity.cert_part2).digest()
-    return hashlib.sha1(SEC16 + identity.android_id + sha1_1).digest()[:16]
+    return hashlib.sha1(SEC16 + identity.key1_salt + sha1_1).digest()[:16]
 
 
 def k_to_tag(k: bytes) -> bytes:
