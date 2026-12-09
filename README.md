@@ -13,6 +13,8 @@ content key --+--> tag --> kdContext --> state --> template --> plaintext
 The arena can be supplied (a capture, a device seed, two slot words) or derived
 from the content key, so a content key alone is enough to walk the whole chain.
 
+The project is named after [Misuzu Hataya(秦谷美鈴)](https://bangumi.tv/character/156519).
+
 ## Install
 
 ```sh
