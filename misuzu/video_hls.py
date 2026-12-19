@@ -115,6 +115,24 @@ def build_hls_fake_buffer(sample: HlsSample) -> bytes:
     return prefix + protected
 
 
+def _subsample_buffers(sample: HlsSample) -> list[tuple[int, int, bytes]]:
+    """Return one ``(offset, length, fake_buffer)`` per protected subsample range.
+
+    CBCS resets the pattern/CBC chain at each subsample boundary, so each
+    protected range needs its own NfcR invocation with the constant IV.
+    """
+    spans, _protected = _protected_ranges(sample)
+    raw = bytes(sample.sample)
+    out: list[tuple[int, int, bytes]] = []
+    for start, length in spans:
+        if length <= 0:
+            continue
+        region = raw[start:start + length]
+        prefix = struct.pack(">I", 32 + len(region)) + b"\x21" + b"\x00" * 31
+        out.append((start, length, prefix + region))
+    return out
+
+
 def apply_hls_decrypted(sample: HlsSample, fake_output: bytes) -> bytes:
     """Scatter the decrypted protected range from an NfcR output back into ``sample``."""
     spans, protected = _protected_ranges(sample)
@@ -319,9 +337,20 @@ def decrypt_hls_samples(
     items = [sample.sample if isinstance(sample.sample, bytes) else bytes(sample.sample) for sample in samples]
     if not items:
         return []
-    fake_inputs = [build_hls_fake_buffer(sample) for sample in samples]
+    flat_buffers: list[bytes] = []
+    plans: list[list[tuple[int, int, int]]] = []
+    for sample in samples:
+        sample.validate()
+        ranges = _subsample_buffers(sample)
+        plan: list[tuple[int, int, int]] = []
+        for start, length, buffer in ranges:
+            plan.append((start, length, len(flat_buffers)))
+            flat_buffers.append(buffer)
+        plans.append(plan)
+    if not flat_buffers:
+        return items
     fake_outputs = decrypt_samples(
-        fake_inputs,
+        flat_buffers,
         session_dir=session_dir,
         adam_id=adam_id,
         key_uri=key_uri,
@@ -331,7 +360,16 @@ def decrypt_hls_samples(
         log_path=log_path,
         workers=workers,
     )
-    return [
-        apply_hls_decrypted(sample, output)
-        for sample, output in zip(samples, fake_outputs)
-    ]
+    results: list[bytes] = []
+    for raw, plan in zip(items, plans):
+        out = bytearray(raw)
+        for start, length, output_index in plan:
+            fake = fake_outputs[output_index]
+            if len(fake) < _NFC_PREFIX_LEN:
+                raise ValueError("short NfcR output")
+            decrypted = fake[_NFC_PREFIX_LEN:_NFC_PREFIX_LEN + length]
+            if len(decrypted) != length:
+                raise ValueError("NfcR output length does not match protected data")
+            out[start:start + length] = decrypted
+        results.append(bytes(out))
+    return results

@@ -62,6 +62,30 @@ class VideoHlsAdapterTests(unittest.TestCase):
         self.assertEqual(result[0][:4], bytes(range(4)))
         self.assertEqual(result[0][4:], bytes(b ^ 0x33 for b in sample.sample[4:]))
 
+    def test_decrypt_hls_samples_isolates_each_subsample(self):
+        raw = bytes(range(60))
+        sample = video_hls.HlsSample(raw, ((5, 20), (3, 32)))
+        calls = []
+
+        def fake_decrypt(buffers, **kwargs):
+            calls.append(list(buffers))
+            out = []
+            for buf in buffers:
+                changed = bytearray(buf)
+                changed[36:] = bytes(b ^ 0xFF for b in buf[36:])
+                out.append(bytes(changed))
+            return out
+
+        with mock.patch.object(video_hls, "decrypt_samples", side_effect=fake_decrypt):
+            result = video_hls.decrypt_hls_samples(
+                [sample], session_dir="/tmp/session", adam_id="1", key_uri="skd://x/c0"
+            )
+        self.assertEqual(len(calls[0]), 2)
+        self.assertEqual(result[0][:5], raw[:5])
+        self.assertEqual(result[0][5:25], bytes(b ^ 0xFF for b in raw[5:25]))
+        self.assertEqual(result[0][25:28], raw[25:28])
+        self.assertEqual(result[0][28:], bytes(b ^ 0xFF for b in raw[28:]))
+
     def test_parallel_workers_preserve_order(self):
         items = [b"a", b"b", b"c", b"d", b"e"]
 
