@@ -1189,6 +1189,9 @@ def dispatch_extra(ctx,pc):
         return ret_val(ctx,1)
     if name in ('sem_signal',):
         return ret_val(ctx,0)
+    if name=='li197_log':
+        print('VM_LI197 args',[hex(ctx.r[i]) for i in (7,6,2,1,8,9)],file=sys.stderr)
+        EXTRA_NAMES.pop(pc,None); return pc
     if name=='http_start_sync':
         return MPBASE[0]+0xe0960
     if name=='url_error_zero':
@@ -2218,6 +2221,8 @@ if __name__=='__main__':
             if cppbase is None or a<cppbase: cppbase=a
     if cppbase:
         EXTRA_NAMES[cppbase+0xbb010]='cxx_throw'
+    if apmbase:
+        EXTRA_NAMES[apmbase+0x3e2500]='li197_log'
     if mpbase:
         MPBASE[0]=mpbase
         EXTRA_NAMES[mpbase+0x127f70]='sem_wait'
