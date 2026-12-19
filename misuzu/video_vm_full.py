@@ -7,6 +7,9 @@ DATA=Path(os.environ.get('MISUZU_VIDEO_VM_DATA','/tmp/fullvm_data'))
 PAGE=0x1000
 print('loading data...', file=sys.stderr)
 INSNS=pickle.loads(zlib.decompress((DATA/'insns.z').read_bytes()))
+_extra=DATA/'insns_extra.z'
+if _extra.exists():
+    INSNS.update(pickle.loads(zlib.decompress(_extra.read_bytes())))
 PAGES=pickle.loads(zlib.decompress((DATA/'pages.z').read_bytes()))
 GLUE=pickle.loads((DATA/'glue.pkl').read_bytes())
 STUB_NAMES=GLUE['stub_names']
@@ -100,6 +103,7 @@ def res_reg(nm):
     if nm in GPR: return GPR.index(nm)
     if nm.startswith('xmm'): return ('xmm',int(nm[3:]))
     raise KeyError('reg '+nm)
+FALLBACK_INSNS={}
 try:
     import capstone as _cs_mod
     _cs=_cs_mod.Cs(_cs_mod.CS_ARCH_X86,_cs_mod.CS_MODE_64); _cs.detail=True
@@ -115,7 +119,7 @@ def _decode_fallback(pc):
             if base=='rip': ops.append(('m',('abs',(ins.address+ins.size+o.mem.disp)&0xffffffffffffffff),None,1,0,o.size,seg))
             else: ops.append(('m',base,index,o.mem.scale,o.mem.disp,o.size,seg))
         else: raise RuntimeError('optype')
-    rec=(ins.mnemonic,ops,ins.size); INSNS[pc]=rec; return rec
+    rec=(ins.mnemonic,ops,ins.size); INSNS[pc]=rec; FALLBACK_INSNS[pc]=rec; return rec
 def decode_block(addr):
     out=[]; pc=addr
     while True:
@@ -2269,6 +2273,12 @@ def _elf_dynamic_symbols(path):
             out.append((st_value,nm))
     return out
 
+def _dump_extra_insns():
+    out=os.environ.get('MISUZU_VIDEO_VM_DUMP_INSNS')
+    if out and FALLBACK_INSNS:
+        Path(out).write_bytes(zlib.compress(pickle.dumps(FALLBACK_INSNS)))
+        print('DUMP_INSNS',len(FALLBACK_INSNS),'->',out,file=sys.stderr)
+
 EXTRA_NAMES={}
 if __name__=='__main__':
     base=None
@@ -2462,6 +2472,36 @@ if __name__=='__main__':
             if kdptr and DRV_STATE.get('kdslot') is None:
                 slot=mem_u(kdptr,8); token=mem_u(slot,4) if slot else 0
                 DRV_STATE['kdslot']=slot; DRV_STATE['kd']=token
+            batch_in=os.environ.get('MISUZU_VIDEO_VM_SAMPLE_BATCH')
+            if batch_in:
+                raw=Path(batch_in).read_bytes()
+                samples=[]; pos=0
+                while pos+4<=len(raw):
+                    ln=int.from_bytes(raw[pos:pos+4],'little'); pos+=4
+                    if pos+ln>len(raw): raise ValueError('truncated sample batch')
+                    samples.append(raw[pos:pos+ln]); pos+=ln
+                if pos!=len(raw): raise ValueError('trailing bytes in sample batch')
+                outs=[]
+                for idx,sample in enumerate(samples):
+                    inp=stub_malloc(len(sample)); mem_write(inp,sample)
+                    outp=stub_malloc(len(sample)); mem_write(outp,b'\x00'*len(sample))
+                    rc=nested_call(ctx,base+0x22b80,[DRV_STATE['kd'],4,inp,outp,len(sample)])
+                    if rc!=0:
+                        raise RuntimeError('NfcR failed rc=%#x sample=%d len=%d'%(rc,idx,len(sample)))
+                    outb=mem_read(outp,len(sample))
+                    outs.append(outb)
+                    if idx==0 or (idx+1)%50==0 or idx+1==len(samples):
+                        print('NFC_BATCH',idx+1,'/',len(samples),'rc',hex(rc),'len',len(outb),file=sys.stderr)
+                out_path=os.environ.get('MISUZU_VIDEO_VM_OUT_BATCH')
+                if out_path:
+                    blob=bytearray()
+                    for outb in outs:
+                        blob+=len(outb).to_bytes(4,'little')+outb
+                    Path(out_path).write_bytes(bytes(blob))
+                print('NFC_DONE',len(outs),file=sys.stderr)
+                _dump_extra_insns()
+                DRV_STATE['stage']='done'; save_snap(ctx,'/tmp/vm_state_drv_done.pkl')
+                break
             try: sample=Path(os.environ.get('MISUZU_VIDEO_VM_SAMPLE','/tmp/mv_v_sample1.bin')).read_bytes()
             except Exception: sample=b''
             if DRV_STATE.get('resume_pc'):
@@ -2473,6 +2513,7 @@ if __name__=='__main__':
                 rc=nested_call(ctx,base+0x22b80,[DRV_STATE['kd'],4,inp,outp,len(sample)]); DRV_STATE.pop('resume_pc',None)
             outb=mem_read(outp,len(sample)); Path('/tmp/vm_sample1_out.bin').write_bytes(outb)
             print('NFC rc',hex(rc),'outlen',len(outb),'head',outb[:24].hex(),file=sys.stderr)
+            _dump_extra_insns()
             DRV_STATE['stage']='done'; save_snap(ctx,'/tmp/vm_state_drv_done.pkl')
             break
         else:

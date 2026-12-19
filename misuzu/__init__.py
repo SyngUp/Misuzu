@@ -29,6 +29,7 @@ from .pipeline import (
     build_template,
     build_template_bytes,
 )
+from .video_hls import HlsSample, decrypt_hls_samples, decrypt_samples as decrypt_video_samples
 from .tag import (
     DeviceIdentity,
     derive_key1,
@@ -60,6 +61,9 @@ __all__ = [
     "build_template_bytes",
     "decrypt_sample",
     "decrypt_template",
+    "decrypt_video_samples",
+    "decrypt_hls_samples",
+    "HlsSample",
     "deep_inputs",
     "derive_arena",
     "derive_key1",
