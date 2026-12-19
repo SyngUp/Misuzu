@@ -1,19 +1,13 @@
-"""Pure-Python HLS music-video sample decryption through the lifted video VM.
+"""Pure-Python HLS music-video sample decryption.
 
-The lifted VM in :mod:`misuzu.video_vm_full` runs the FairPlay Android
-``getPersistentKey -> KDProcessPersistentKeyWithAT -> NfcR`` chain entirely in
-Python.  This module is the small public adapter used by callers such as Hiro:
+``decrypt_hls_samples`` is the active path: it decrypts each ``senc``
+subsample protected range directly with the pure-Python NfcR AES-128-CBC cbcs
+codec in :mod:`misuzu.video_nfc_fast`, preserving clear bytes and scattering
+plaintext back into the sample.
 
-* :func:`pack_samples` / :func:`unpack_samples` frame a batch of NAL buffers
-  for the VM driver.
-* :func:`decrypt_samples` runs the lifted NfcR sample transform over a batch of
-  prepared NAL buffers.
-* :class:`HlsSample` + :func:`decrypt_hls_samples` handle the extra detail of
-  CMAF/cbcs HLS video: NfcR expects a length-prefixed NAL buffer whose first
-  32 NAL bytes are clear, while an HLS sample carries ``senc`` subsample
-  clear/protected ranges.  A synthetic 36-byte prefix maps the protected range
-  to NfcR's first encrypted block; the decrypted protected bytes are then
-  scattered back into the original sample.
+The older lifted-VM batch helpers (``pack_samples``, ``decrypt_samples``) and
+fake-buffer helpers remain for compatibility and regression tests; they are no
+longer used by the HLS download path.
 """
 from __future__ import annotations
 
@@ -29,6 +23,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterable, Sequence
 
+from .video_nfc_fast import decrypt_cbcs_region
+
 __all__ = [
     "HlsSample",
     "pack_samples",
@@ -37,6 +33,7 @@ __all__ = [
     "apply_hls_decrypted",
     "decrypt_samples",
     "decrypt_hls_samples",
+    "decrypt_cbcs_region",
 ]
 
 # NfcR selector 4 treats the first 32 bytes after the 4-byte NAL length as
@@ -328,52 +325,41 @@ def decrypt_samples(
 def decrypt_hls_samples(
     samples: Sequence[HlsSample],
     *,
-    session_dir: str | os.PathLike[str],
-    adam_id: str,
-    key_uri: str,
+    content_key: bytes | None = None,
+    content_iv: bytes | None = None,
+    session_dir: str | os.PathLike[str] | None = None,
+    adam_id: str | None = None,
+    key_uri: str | None = None,
     data_dir: str | os.PathLike[str] | None = None,
     runtime_dir: str | os.PathLike[str] | None = None,
     resume_snapshot: str | os.PathLike[str] | None = None,
     log_path: str | os.PathLike[str] | None = None,
     workers: int | None = None,
 ) -> list[bytes]:
-    """Decrypt encrypted HLS video samples using ``senc`` subsample ranges."""
-    items = [sample.sample if isinstance(sample.sample, bytes) else bytes(sample.sample) for sample in samples]
-    if not items:
-        return []
-    flat_buffers: list[bytes] = []
-    plans: list[list[tuple[int, int, int]]] = []
+    """Decrypt encrypted HLS video samples with the pure-Python NfcR codec.
+
+    Each ``senc`` protected range is decrypted independently with AES-128-CBC
+    in cbcs 1:9 pattern mode.  Clear bytes and clear gaps between subsamples
+    are preserved; every complete 16-byte encrypted block is processed,
+    including a block ending exactly at the end of the protected range.
+    Legacy VM-related keyword arguments are accepted for call-site
+    compatibility but are no longer used.
+    """
+    del session_dir, adam_id, key_uri, data_dir, runtime_dir, resume_snapshot, log_path, workers
+    key = None if content_key is None else bytes(content_key)
+    iv = None if content_iv is None else bytes(content_iv)
+    results: list[bytes] = []
     for sample in samples:
         sample.validate()
-        ranges = _subsample_buffers(sample)
-        plan: list[tuple[int, int, int]] = []
-        for start, length, buffer in ranges:
-            plan.append((start, length, len(flat_buffers)))
-            flat_buffers.append(buffer)
-        plans.append(plan)
-    if not flat_buffers:
-        return items
-    fake_outputs = decrypt_samples(
-        flat_buffers,
-        session_dir=session_dir,
-        adam_id=adam_id,
-        key_uri=key_uri,
-        data_dir=data_dir,
-        runtime_dir=runtime_dir,
-        resume_snapshot=resume_snapshot,
-        log_path=log_path,
-        workers=workers,
-    )
-    results: list[bytes] = []
-    for raw, plan in zip(items, plans):
-        out = bytearray(raw)
-        for start, length, output_index in plan:
-            fake = fake_outputs[output_index]
-            if len(fake) < _NFC_PREFIX_LEN:
-                raise ValueError("short NfcR output")
-            decrypted = fake[_NFC_PREFIX_LEN:_NFC_PREFIX_LEN + length]
-            if len(decrypted) != length:
-                raise ValueError("NfcR output length does not match protected data")
-            out[start:start + length] = decrypted
-        results.append(bytes(out))
+        raw = bytearray(sample.sample)
+        cursor = 0
+        for clear, length in sample.subsamples:
+            cursor += clear
+            if length:
+                decrypted = decrypt_cbcs_region(
+                    bytes(raw[cursor:cursor + length]), key=key, iv=iv,
+                )
+                raw[cursor:cursor + length] = decrypted
+            cursor += length
+        results.append(bytes(raw))
     return results
