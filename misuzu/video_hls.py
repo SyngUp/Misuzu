@@ -131,7 +131,7 @@ def _subsample_buffers(sample: HlsSample) -> list[tuple[int, int, bytes]]:
         # NfcR's final-block loop stops one byte early when a 16-byte encrypted
         # block ends exactly at the buffer end (protected_len % 160 == 16).
         # Append one trailing clear block so the final encrypted block is complete.
-        pad = b"\x00" * 16
+        pad = b"\x00" * 16 if length % 160 == 16 else b""
         prefix = struct.pack(">I", 32 + len(region) + len(pad)) + b"\x21" + b"\x00" * 31
         out.append((start, length, prefix + region + pad))
     return out
