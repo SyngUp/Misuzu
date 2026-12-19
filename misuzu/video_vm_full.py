@@ -1,8 +1,9 @@
 import hashlib
+import threading
 import os, struct, time, zlib, pickle, sys, re
 from pathlib import Path
 from dataclasses import dataclass
-DATA=Path(os.environ.get('MISUZU_VIDEO_VM_DATA','/tmp/fullvm_data'))
+DATA=Path('/tmp/fullvm_data')
 PAGE=0x1000
 print('loading data...', file=sys.stderr)
 INSNS=pickle.loads(zlib.decompress((DATA/'insns.z').read_bytes()))
@@ -596,6 +597,8 @@ def exec_ins(ctx,ins):
     if mn in ('nop','endbr64','vzeroupper','mfence','lfence','sfence','pause','prefetcht0','prefetcht1','prefetchnta'): return addr+size,False
     if mn=='cpuid':
         ctx.s(0,4,1); ctx.s(3,4,0x756e6547); ctx.s(2,4,0x49656e69); ctx.s(1,4,0x6c65746e); return addr+size,False
+    if mn=='popcnt':
+        w=ops[0][2]; v=rop(1,w)&((1<<(8*w))-1); res=v.bit_count(); ctx.zf=(res==0); wop(0,res,w); return addr+size,False
     if mn in ('tzcnt','bsf','bsr'):
         w=ops[0][2]; v=rop(1,w); mask=(1<<(8*w))-1; v&=mask
         if v==0: ctx.cf=True; ctx.zf=True; res=w*8 if mn!='bsr' else 0
@@ -677,6 +680,15 @@ def exec_ins(ctx,ins):
         import struct as _st; bs=_st.pack('<f',float(sv)); arr=ctx.xmm[ops[0][1][1]]
         for i in range(4): arr[i]=bs[i]
         return addr+size,False
+    if mn in ('cvttsd2si','cvtsd2si','cvttsd2si64','cvtss2si') or mn in ('cvttss2si',):
+        import struct as _st, math
+        if 'sd' in mn:
+            bs=read_xmm(ctx,ops[1]) if ops[1][0]=='r' and isinstance(ops[1][1],tuple) else mem_read(ea(ctx,ops[1]),8)
+            f=_st.unpack('<d',bs[:8])[0]
+        else:
+            bs=read_xmm(ctx,ops[1]) if ops[1][0]=='r' and isinstance(ops[1][1],tuple) else mem_read(ea(ctx,ops[1]),4)
+            f=_st.unpack('<f',bs[:4])[0]
+        w=ops[0][2]; iv=int(f) if math.isfinite(f) else -(1<<(w*8-1)); wop(0,iv,w); return addr+size,False
     if mn in ('cvttss2si','cvtss2si'):
         import struct as _st; bs=read_xmm(ctx,ops[1]); f=_st.unpack('<f',bs[:4])[0]
         w=ops[0][2]; wop(0,int(f),w); return addr+size,False
@@ -951,6 +963,8 @@ def exec_ins(ctx,ins):
         a=read_xmm(ctx,ops[0]); b=read_xmm(ctx,ops[1]); write_xmm(ctx,ops[0],simdm[mn](a,b)); return addr+size,False
     if mn=='pmovmskb':
         a=read_xmm(ctx,ops[1]); wop(0,pmovmskb(a),4); return addr+size,False
+    if mn=='pextrw':
+        imm=ops[2][1]&0xff; bs=read_xmm(ctx,ops[1]); v=_u(bs,(imm%8)*2,2); wop(0,v,4); return addr+size,False
     if mn in ('pextrq','pextrd','pextrb'):
         imm=ops[2][1]&0xff; w={ 'pextrq':8,'pextrd':4,'pextrb':1}[mn]; bs=read_xmm(ctx,ops[1]); v=_u(bs,imm*w,w); wop(0,v,w); return addr+size,False
     if mn in ('pinsrw','pinsrd','pinsrb'):
@@ -977,6 +991,7 @@ def exec_ins(ctx,ins):
 
 
 import hashlib
+import threading
 
 def patch_base():
     for slot,tgt in GLUE['patches'].items():
@@ -993,8 +1008,16 @@ VFD_NAMES={}
 MMAP_NEXT=[0x730000000000]
 MMAPS={}
 CURL_STATE={}
+VM_LOCK=threading.Lock()
+SCHED_COND=threading.Condition()
+COND_WAITERS={}
+CURRENT=threading.local()
+_NEXT_TID=[1]
 CURL_UNKNOWN_OPTS={}
 DRV_STATE={}
+MPBASE=[0]
+HTTP_SETUP={'this':0,'hooked':False}
+FAKE={}
 
 HASH_STATES={}
 STRTOK_STATE={'p':0}
@@ -1016,10 +1039,37 @@ from collections import deque
 RECENT=deque(maxlen=80)
 def HTTP_HANDLER(url,method,headers,body):
     import urllib.request, gzip
-    req=urllib.request.Request(url,data=(body if method in ('POST','PUT','PATCH') else None),method=method)
+    if (os.environ.get('MISUZU_FPS_INJECT','0')=='1') and ('/music/fps' in url or 'fps' in url):
+        rp=Path(os.environ.get('MISUZU_FPS_REPLY','/tmp/fps_c0_reply.json'))
+        data=rp.read_bytes() if rp.exists() else b'{"status":-1004}'
+        print('INJECT_FPS',url,len(body),'->',len(data),file=sys.stderr)
+        return 200,[('Content-Type','application/json'),('Content-Length',str(len(data)))],data
+    print('HTTP_REAL',method,url,'hdrs',len(headers),'body',len(body),file=sys.stderr)
+    if 'fps' in url and not any(h.lower().startswith('cookie:') for h in headers):
+        try:
+            import sqlite3, urllib.parse
+            host=urllib.parse.urlparse(url).hostname or ''
+            cp=Path(os.environ.get('MISUZU_VIDEO_VM_SESSION','/tmp/vminput'))/'mpl_db'/'cookies.sqlitedb'
+            con=sqlite3.connect(str(cp)); cs=[]
+            for dom,name,val in con.execute('select domain,name,value from cookies'):
+                if host.endswith(dom.lstrip('.')) or dom.lstrip('.') in host: cs.append(f'{name}={val}')
+            con.close()
+            if cs: headers=list(headers)+['Cookie: '+'; '.join(cs)]
+            low={h.split(':',1)[0].strip().lower() for h in headers if ':' in h}
+            extra=[('X-Apple-Store-Front','143462-1,31 t:music31'),
+                   ('X-Apple-AMD-M','Huoze0itqIi3mpAgAud8a8CYcaPbq8nMo/N2Oo162oeRryCmZOxKhWKcXIiVvte97xanvVYFVXslkv8E'),
+                   ('X-Apple-AMD','AAAABAAAABBqH4uqPD3j6V+fN5/raRMN')]
+            for k,v in extra:
+                if k.lower() not in low: headers.append(f'{k}: {v}')
+            print('HTTP_HEADERS',headers,file=sys.stderr)
+        except Exception as e: print('COOKIE_ERR',e,file=sys.stderr)
+    hmap={}
     for hl in headers:
         if ':' in hl:
-            k,v=hl.split(':',1); req.add_header(k.strip(),v.strip())
+            k,v=hl.split(':',1); k=k.strip(); v=v.strip()
+            if v: hmap[k]=v
+    req=urllib.request.Request(url,data=(body if method in ('POST','PUT','PATCH') else None),headers=hmap,method=method)
+    print('URLLIB_HDRS',list(req.header_items()),file=sys.stderr)
     try:
         with urllib.request.urlopen(req,timeout=30) as resp:
             data=resp.read()
@@ -1054,6 +1104,69 @@ def resolve_sym(name):
     if any(lo<=val<hi for lo,hi in EXEC_RANGES):
         return val
     return ensure_stub(name)
+
+def _cond_key(addr): return addr
+def vm_block_on(key, timeout=None):
+    ev=[False]
+    with SCHED_COND:
+        COND_WAITERS.setdefault(key,[]).append(ev)
+        try:
+            VM_LOCK.release()
+        except RuntimeError:
+            pass
+        end=None if timeout is None else time.time()+timeout
+        while not ev[0]:
+            if end is None:
+                SCHED_COND.wait()
+            else:
+                rem=end-time.time()
+                if rem<=0: break
+                SCHED_COND.wait(rem)
+        try:
+            COND_WAITERS[key].remove(ev)
+            if not COND_WAITERS[key]: COND_WAITERS.pop(key,None)
+        except Exception: pass
+        VM_LOCK.acquire()
+    return ev[0]
+def vm_cond_signal(key, all_=False):
+    with SCHED_COND:
+        ws=COND_WAITERS.get(key)
+        if ws:
+            if all_:
+                for e in ws: e[0]=True
+            else:
+                ws[0][0]=True
+            SCHED_COND.notify_all()
+def thread_sleep_yield(key, timeout=None): return vm_block_on(key,timeout)
+def vm_thread_entry(start_pc, arg, tid):
+    VM_LOCK.acquire()
+    try:
+        ctx=Ctx()
+        sp=0x6c0000000000 + tid*0x100000 + 0x80000
+        sp=(sp-8)&~0xf; sp+=8
+        ctx.r[4]=sp
+        mem_w(sp,8,0x641000000001)
+        ctx.r[7]=arg
+        CURRENT.ctx=ctx
+        pc=start_pc; steps=0
+        while pc!=0x641000000001:
+            if pc in EXTRA_NAMES: pc=dispatch_extra(ctx,pc); steps+=1; continue
+            if pc in STUB_NAMES: pc=dispatch_stub(ctx,pc); steps+=1; continue
+            if pc==CALLBACK_SENTINEL:
+                orig_ret,orig_rsp=CALLBACK_STACK.pop(); ctx.r[4]=orig_rsp+8; ctx.r[0]=0; pc=orig_ret; continue
+            if pc==TRAMP:
+                ctx.r[0]=0; ctx.r[4]=once_state['retrsp']+8; pc=once_state['retaddr']; continue
+            if pc not in INSNS and _cs is None: break
+            blk=get_block(pc)
+            for ins in blk:
+                pc,term=exec_ins(ctx,ins); steps+=1
+                if term: break
+    except Exception as e:
+        print('THREAD_ERR',tid,e,file=sys.stderr)
+    finally:
+        try: VM_LOCK.release()
+        except Exception: pass
+
 def dispatch_extra(ctx,pc):
     name=EXTRA_NAMES[pc]
     if name=='hybris_init_libs':
@@ -1076,6 +1189,69 @@ def dispatch_extra(ctx,pc):
         return ret_val(ctx,1)
     if name in ('sem_signal',):
         return ret_val(ctx,0)
+    if name=='http_start_sync':
+        return MPBASE[0]+0xe0960
+    if name=='url_error_zero':
+        p=stub_malloc(16); mem_write(p,b'\x00'*16); return ret_val(ctx,p)
+    if name=='url_response_fake':
+        if not FAKE:
+            jp=None
+            if os.environ.get('MISUZU_FPS_INJECT','0')=='1':
+                jp=Path(os.environ.get('MISUZU_FPS_REPLY','/tmp/fps_c0_reply.json')).read_bytes()
+            else:
+                cands=[(k,v) for k,v in CURL_STATE.items() if v.get('url')]
+                if cands:
+                    st=max(cands,key=lambda kv:kv[0])[1]
+                    url=st['url'].decode('utf-8','replace')
+                    hdrs=[]; node=st.get('headers',0)
+                    for _ in range(1000):
+                        if not node: break
+                        hdrs.append(read_cstr(mem_u(node,8),8192).decode('latin1')); node=mem_u(node+8,8)
+                    method='POST' if st.get('post') else 'GET'
+                    b=b''; pf=st.get('postfields',0); sz=st.get('postfieldsize',0)
+                    if pf and sz: b=mem_read(pf,sz)
+                    Path('/tmp/vm_fps_req.bin').write_bytes(b)
+                    stt,rh,rb=HTTP_HANDLER(url,method,hdrs,b)
+                    print('LIVE_FPS',stt,len(rb),rb[:80],file=sys.stderr)
+                    if stt==200 and rb: jp=rb
+            if jp is None: jp=Path(os.environ.get('MISUZU_FPS_REPLY','/tmp/fps_c0_reply.json')).read_bytes()
+            FAKE['json_ptr']=stub_malloc(len(jp)); mem_write(FAKE['json_ptr'],jp); FAKE['json_len']=len(jp)
+            fo=stub_malloc(0x40); mem_write(fo,b'\x00'*0x40)
+            fd=stub_malloc(0x30); mem_write(fd,b'\x00'*0x30); mem_w(fd+8,8,len(jp)); mem_w(fd+0x18,8,FAKE['json_ptr'])
+            fh=stub_malloc(0x40); mem_write(fh,b'\x00'*0x40); mem_w(fh+0x30,8,fd)
+            rs=stub_malloc(16); mem_w(rs,8,fo); mem_w(rs+8,8,0)
+            us=stub_malloc(16); mem_w(us,8,fh); mem_w(us+8,8,0)
+            FAKE.update({'resp_sp':rs,'under_sp':us,'active':True})
+            print('FAKE_URLRESP',hex(rs),hex(us),len(jp),file=sys.stderr)
+        return ret_val(ctx,FAKE['resp_sp'])
+    if name=='underlying_fake':
+        return ret_val(ctx,FAKE['under_sp'])
+    if name=='data_bytes_fake':
+        if FAKE.get('active'): return ret_val(ctx,FAKE['json_ptr'])
+        EXTRA_NAMES.pop(pc,None); return pc
+    if name=='data_length_fake':
+        if FAKE.get('active'):
+            FAKE['length_hits']=FAKE.get('length_hits',0)+1
+            if FAKE['length_hits']>=1:
+                FAKE['active']=False
+                EXTRA_NAMES.pop(next(k for k,v in list(EXTRA_NAMES.items()) if v=='data_bytes_fake'),None)
+                EXTRA_NAMES.pop(pc,None)
+            return ret_val(ctx,FAKE['json_len'])
+        EXTRA_NAMES.pop(pc,None); return pc
+    if name=='http_setup_entry':
+        if not HTTP_SETUP['hooked']:
+            HTTP_SETUP['this']=ctx.r[7]; HTTP_SETUP['hooked']=True
+            ret=mem_u(ctx.r[4],8); EXTRA_NAMES[ret]='http_setup_done'
+            print('HTTP_SETUP_ENTRY this=',hex(ctx.r[7]),'ret=',hex(ret),file=sys.stderr)
+            EXTRA_NAMES.pop(pc,None)
+        return pc
+    if name=='http_setup_done':
+        try:
+            print('HTTP_SETUP_DONE calling perform this=',hex(HTTP_SETUP['this']),file=sys.stderr)
+            nested_call(ctx,MPBASE[0]+0xfcca0,[HTTP_SETUP['this']])
+        except Exception as e: print('HTTP_SETUP_DONE err',e,file=sys.stderr)
+        EXTRA_NAMES.pop(pc,None)
+        return pc
     if name in ('cache_init','accountstore_init'):
         return ret_val(ctx,0)
     if name in ('cxx_throw',):
@@ -1203,6 +1379,16 @@ def dispatch_stub(ctx,pc):
             if rec and rec[3] and rec[1]>=0:
                 try: os.pwrite(rec[1],mem_read(page,rec[0]),rec[2])
                 except OSError: pass
+            return ret_val(ctx,0)
+        if name=='qsort':
+            base=arg(0); n=arg(1); sz=arg(2); comp=arg(3)
+            import functools
+            items=[(base+i*sz, mem_read(base+i*sz,sz)) for i in range(n)]
+            def cmp(a,b):
+                r=nested_call(ctx,comp,[a[0],b[0]])
+                return r-0x100000000 if r&0x80000000 else r
+            items.sort(key=functools.cmp_to_key(cmp))
+            for i,(_,dat) in enumerate(items): mem_write(base+i*sz,dat)
             return ret_val(ctx,0)
         if name in ('flock',): return ret_val(ctx,0)
         if name in ('fcntl','fcntl64'):
@@ -1338,6 +1524,8 @@ def dispatch_stub(ctx,pc):
         if name.startswith('pthread_mutex') or name.startswith('pthread_rwlock') or name.startswith('pthread_cond') or name in ('pthread_once','_ZNSt6__ndk111__call_onceERVmPvPFvS2_E','pthread_self','pthread_create','pthread_join','pthread_detach','pthread_setspecific','pthread_getspecific','pthread_key_create','pthread_key_delete','pthread_attr_init','pthread_attr_destroy','pthread_attr_setdetachstate','pthread_attr_setstacksize'):
             if name=='pthread_create':
                 if arg(0): mem_w(arg(0),8,0x1234)
+                return ret_val(ctx,0)
+            if name in ('pthread_cond_wait','pthread_cond_timedwait','pthread_cond_signal','pthread_cond_broadcast'):
                 return ret_val(ctx,0)
             if name=='pthread_once':
                 once=arg(0); init=arg(1); val=mem_u(once,4)
@@ -1838,6 +2026,9 @@ def dispatch_stub(ctx,pc):
             return ret_val(ctx,0)
         if name in ('curl_easy_getinfo',):
             h=arg(0); info=arg(1); out=arg(2); st=CURL_STATE.get(h,{})
+            if not st or 'httpcode' not in st:
+                cands=[(k,v) for k,v in CURL_STATE.items() if 'httpcode' in v]
+                if cands: st=max(cands,key=lambda kv:kv[0])[1]
             if info==0x200002:
                 mem_w(out,4,st.get('httpcode',0)); return ret_val(ctx,0)
             if info==0x100001:
@@ -1851,6 +2042,9 @@ def dispatch_stub(ctx,pc):
             s=b'libcurl/8.0.0'; p=stub_malloc(len(s)+1); mem_write(p,s+b'\0'); return ret_val(ctx,p)
         if name in ('curl_easy_perform','curl_easy_perform2'):
             h=arg(0); st=CURL_STATE.get(h,{})
+            if not st or not st.get('url'):
+                cands=[(k,v) for k,v in CURL_STATE.items() if v.get('url')]
+                if cands: st=max(cands,key=lambda kv:kv[0])[1]
             url=st.get('url',b'').decode('utf-8','replace')
             print('CURL_PERFORM',h,st.get('url'),file=sys.stderr)
             if not url:
@@ -1876,6 +2070,7 @@ def dispatch_stub(ctx,pc):
             st['httpcode']=status; st['content_type']=b''; st['effective_url']=url.encode()
             for k,v in rhdrs:
                 if k.lower()=='content-type': st['content_type']=v.encode('latin1')
+            print('CURL_ST', {k:(v if isinstance(v,(int,bytes)) else str(v)) for k,v in st.items()}, file=sys.stderr)
             # header callback
             hfn=st.get('headerfn',0); hdata=st.get('headerdata',0)
             if hfn:
@@ -1888,7 +2083,8 @@ def dispatch_stub(ctx,pc):
             if wfn:
                 p=stub_malloc(max(1,len(rbody)))
                 if rbody: mem_write(p,rbody)
-                nested_call(ctx,wfn,[p,1,len(rbody),wdata])
+                rv=nested_call(ctx,wfn,[p,1,len(rbody),wdata])
+                print('CURL_WRITE_CB',hex(wfn),hex(wdata),'rv',hex(rv),file=sys.stderr)
             elif wfn==0 and rbody:
                 pass
             print('CURL',method,url,'hdrs',len(hdrs),'body',len(body),'->',status,len(rbody),file=sys.stderr)
@@ -1996,26 +2192,26 @@ def run_start(entry, regs, ret_sentinel=0x640000000000, max_steps=20000000, ctx=
 EXTRA_NAMES={}
 if __name__=='__main__':
     base=None
-    for l in (DATA/'base_maps.txt').read_text().splitlines():
+    for l in Path('/tmp/base_load/maps.txt').read_text().splitlines():
         p=l.split()
         if p[3].endswith('libdrm_client.so'):
             a=int(p[0],16)
             if base is None or a<base: base=a
     print('libdrm_client base',hex(base),file=sys.stderr)
     mpbase=None
-    for l in (DATA/'base_maps.txt').read_text().splitlines():
+    for l in Path('/tmp/base_load/maps.txt').read_text().splitlines():
         p=l.split()
         if p[3].endswith('libmediaplatform.so'):
             a=int(p[0],16)
             if mpbase is None or a<mpbase: mpbase=a
     apmbase=None
-    for l in (DATA/'base_maps.txt').read_text().splitlines():
+    for l in Path('/tmp/base_load/maps.txt').read_text().splitlines():
         p=l.split()
         if p[3].endswith('libandroidappmusic.so'):
             a=int(p[0],16)
             if apmbase is None or a<apmbase: apmbase=a
     cppbase=None
-    for l in (DATA/'base_maps.txt').read_text().splitlines():
+    for l in Path('/tmp/base_load/maps.txt').read_text().splitlines():
         p=l.split()
         if p[3].endswith('libc++_shared.so'):
             a=int(p[0],16)
@@ -2023,15 +2219,21 @@ if __name__=='__main__':
     if cppbase:
         EXTRA_NAMES[cppbase+0xbb010]='cxx_throw'
     if mpbase:
+        MPBASE[0]=mpbase
         EXTRA_NAMES[mpbase+0x127f70]='sem_wait'
         EXTRA_NAMES[mpbase+0x127f10]='sem_signal'
         EXTRA_NAMES[mpbase+0xbae90]='cache_init'
+        EXTRA_NAMES[mpbase+0xe0250]='http_start_sync'
     ssbase=None
-    for l in (DATA/'base_maps.txt').read_text().splitlines():
+    for l in Path('/tmp/base_load/maps.txt').read_text().splitlines():
         p=l.split()
         if p[3].endswith('libstoreservicescore.so'):
             a=int(p[0],16)
             if ssbase is None or a<ssbase: ssbase=a
+    if ssbase:
+        EXTRA_NAMES[ssbase+0x1478a0]='url_error_zero'
+        EXTRA_NAMES[ssbase+0x147aa0]='url_response_fake'
+        EXTRA_NAMES[ssbase+0x1a3de0]='underlying_fake'
     EXTRA_NAMES.update({
         base+0x21880:'hybris_init_libs',
         base+0x17560:'embedded_dlsym_in',
@@ -2044,7 +2246,7 @@ if __name__=='__main__':
     entry=base+0x25800
     STACK_BASE=0x6f0000000000; STACK_TOP=STACK_BASE+0x200000; sp=STACK_TOP-0x1000
     def wstr(addr,s): mem_write(addr,s.encode()+b'\0'); return addr
-    rt='/home/lyjw/native-lite-test/runtime'; ses=os.environ.get('MISUZU_VIDEO_VM_SESSION','/tmp/vminput'); lib64=rt+'/rootfs/system/lib64'
+    rt='/home/lyjw/native-lite-test/runtime'; ses='/tmp/vminput'; lib64=rt+'/rootfs/system/lib64'
     # load session files recursively into VFS (basename keys)
     vf={}
     for fp in Path(ses).rglob('*'):
@@ -2058,6 +2260,7 @@ if __name__=='__main__':
 
     ctx=None
     import pickle,zlib
+    VM_LOCK.acquire()
     def load_snap(path):
         d=pickle.loads(zlib.decompress(Path(path).read_bytes()))
         mem_pages.clear(); mem_pages.update({k:bytearray(v) for k,v in d['pages'].items()})
@@ -2116,7 +2319,9 @@ if __name__=='__main__':
                 ck=nested_call(ctx,base+0x1d730,[DRV_STATE['adam'],DRV_STATE['uri'],DRV_STATE['pko']])
             ckb=read_cstr(ck,1<<20) if ck else b''
             print('GETPK ck',hex(ck),len(ckb),ckb[:32],file=sys.stderr)
-            DRV_STATE.update({'stage':'decrypt','ck':ck,'ckb':ckb})
+            pkey_obj=mem_u(DRV_STATE['pko'],8) if DRV_STATE.get('pko') else 0
+            DRV_STATE.update({'stage':'decrypt','ck':ck,'ckb':ckb,'pkey_obj':pkey_obj})
+            print('PKEY_OBJ',hex(pkey_obj),file=sys.stderr)
             save_snap(ctx,'/tmp/vm_state_drv_getpk.pkl')
             if not ck: break
             if os.environ.get('STOP_AFTER_GETPK'): break
@@ -2126,10 +2331,8 @@ if __name__=='__main__':
             else:
                 st=make_stdstring(DRV_STATE['ckb']); cout=stub_malloc(16); mem_write(cout,b'\x00'*16)
                 DRV_STATE['decrypt_cout']=cout; DRV_STATE['decrypt_st']=st
-                if os.environ.get('DIRECT_PK'):
-                    nested_call(ctx,apmbase+0x2112e0,[cout,DRV_STATE['sess'],st])
-                else:
-                    nested_call(ctx,base+0x22970,[cout,DRV_STATE['sess'],st])
+                pkarg=DRV_STATE.get('pkey_obj') or st
+                nested_call(ctx,base+0x22970,[cout,DRV_STATE['sess'],pkarg])
             cout=DRV_STATE.get('decrypt_cout',0)
             pctx=mem_u(cout,8) if cout else 0; print('PCTX',hex(pctx),file=sys.stderr)
             kdptr=nested_call(ctx,base+0x22b40,[pctx]) if pctx else 0
