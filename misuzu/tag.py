@@ -17,6 +17,7 @@ tail1 lives in :mod:misuzu.prf.
 from __future__ import annotations
 
 import hashlib
+import re
 import json
 import os
 from collections.abc import Mapping
@@ -34,11 +35,13 @@ __all__ = [
     "FAIRPLAY_CERT_OID_DER",
     "DeviceIdentity",
     "UnwrappedKey",
+    "UnwrappedVideoKey",
     "extract_cert_oid",
     "derive_key1",
     "k_to_tag",
     "tag_to_k",
     "unwrap",
+    "unwrap_video_persistent_key",
     "derive_tag",
 ]
 
@@ -248,6 +251,52 @@ def unwrap(ck: ContentKey, key1: bytes) -> UnwrappedKey:
         plain=plain,
         key=key,
         tag=tag,
+        skd_uri=skd_uri,
+    )
+
+
+@dataclass(frozen=True)
+class UnwrappedVideoKey:
+    """Every intermediate of the extended 820-byte video persistent-key unwrap."""
+
+    key1: bytes
+    stage1: bytes
+    key2: bytes
+    key3: bytes
+    plain: bytes
+    skd_uri: str
+
+
+def unwrap_video_persistent_key(content_key: bytes, key1: bytes) -> UnwrappedVideoKey:
+    """Unwrap an 820-byte video persistent key (``00050330``) with ``KEY1``.
+
+    This is the same three-pass AES-128-CBC construction as the 452-byte
+    content key, generalized to 51 blocks: the 816-byte body decrypts to
+    ``stage1``; its last block is ``key2``; ``key3`` is the CBC decrypt of the
+    first block under ``key2``/``IV2A``; and the 784-byte TLV payload is the
+    CBC decrypt of ``stage1[16:-16]`` under ``key3``/``IV2B``.
+    """
+    raw = bytes(content_key)
+    key = bytes(key1)
+    if len(key) != 16:
+        raise TagError("KEY1 must be 16 bytes, got %d" % len(key))
+    if len(raw) != 820 or raw[:4] != b"\x00\x05\x03\x30":
+        raise TagError(
+            "video persistent key must be 820 bytes with header 00050330, got %d bytes"
+            % len(raw)
+        )
+    stage1 = aes.cbc_decrypt(key, IV1, raw[4:])
+    key2 = stage1[-16:]
+    key3 = aes.cbc_decrypt(key2, IV2A, stage1[:16])
+    plain = aes.cbc_decrypt(key3, IV2B, stage1[16:-16])
+    match = re.search(rb"skd://[\x21-\x7e]+", plain)
+    skd_uri = match.group(0).decode("ascii", "replace") if match else ""
+    return UnwrappedVideoKey(
+        key1=key,
+        stage1=stage1,
+        key2=key2,
+        key3=key3,
+        plain=plain,
         skd_uri=skd_uri,
     )
 

@@ -36,6 +36,8 @@ from .tag import (
     k_to_tag,
     tag_to_k,
     unwrap,
+    unwrap_video_persistent_key,
+    UnwrappedVideoKey,
 )
 from .template import Template
 
@@ -66,5 +68,7 @@ __all__ = [
     "st_from_state",
     "tag_to_k",
     "unwrap",
+    "UnwrappedVideoKey",
+    "unwrap_video_persistent_key",
     "__version__",
 ]
