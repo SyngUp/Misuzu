@@ -2509,7 +2509,9 @@ if __name__=='__main__':
                     Path(out_path).write_bytes(bytes(blob))
                 print('NFC_DONE',len(outs),file=sys.stderr)
                 _dump_extra_insns()
-                DRV_STATE['stage']='done'; save_snap(ctx,'/tmp/vm_state_drv_done.pkl')
+                DRV_STATE['stage']='done'
+                if out_path:
+                    save_snap(ctx, out_path + '.done.pkl')
                 break
             try: sample=Path(os.environ.get('MISUZU_VIDEO_VM_SAMPLE','/tmp/mv_v_sample1.bin')).read_bytes()
             except Exception: sample=b''

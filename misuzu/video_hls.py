@@ -17,8 +17,10 @@ Python.  This module is the small public adapter used by callers such as Hiro:
 """
 from __future__ import annotations
 
+import concurrent.futures
 import contextlib
 import io
+import multiprocessing
 import os
 import runpy
 import struct
@@ -130,6 +132,92 @@ def apply_hls_decrypted(sample: HlsSample, fake_output: bytes) -> bytes:
     return bytes(out)
 
 
+def _run_vm_batch(
+    items: list[bytes],
+    *,
+    session: Path,
+    adam_id: str,
+    key_uri: str,
+    data_dir: str | None,
+    runtime_dir: str | None,
+    resume_snapshot: str | None,
+    tmp_path: Path,
+    tag: str,
+    log_file: Path | None,
+) -> list[bytes]:
+    script = Path(__file__).with_name("video_vm_full.py")
+    in_path = tmp_path / f"{tag}.in"
+    out_path = tmp_path / f"{tag}.out"
+    in_path.write_bytes(pack_samples(items))
+    env = {
+        "MISUZU_VIDEO_VM_SESSION": str(session),
+        "MISUZU_VIDEO_VM_ADAM": str(adam_id),
+        "MISUZU_VIDEO_VM_URI": str(key_uri),
+        "MISUZU_VIDEO_VM_SAMPLE_BATCH": str(in_path),
+        "MISUZU_VIDEO_VM_OUT_BATCH": str(out_path),
+    }
+    if data_dir is not None:
+        env["MISUZU_VIDEO_VM_DATA"] = str(Path(data_dir).expanduser())
+    if runtime_dir is not None:
+        env["MISUZU_VIDEO_VM_RUNTIME"] = str(Path(runtime_dir).expanduser())
+    if resume_snapshot is not None:
+        env["RESUME_DRIVER"] = str(Path(resume_snapshot).expanduser())
+    old_env = {key: os.environ.get(key) for key in env}
+    os.environ.update(env)
+    sink = log_file.open("w", encoding="utf-8", errors="replace") if log_file is not None else io.StringIO()
+    try:
+        with contextlib.redirect_stdout(sink), contextlib.redirect_stderr(sink):
+            runpy.run_path(str(script), run_name="__main__")
+    except Exception:
+        if isinstance(sink, io.StringIO):
+            tail = sink.getvalue()[-4000:]
+            if tail:
+                import sys
+
+                sys.stderr.write(tail + "\n")
+        raise
+    finally:
+        if log_file is not None:
+            sink.close()
+        for key, value in old_env.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
+    if not out_path.exists():
+        detail = ""
+        if log_file is not None and log_file.exists():
+            detail = log_file.read_text(encoding="utf-8", errors="replace")[-1000:]
+        raise RuntimeError(
+            "video VM produced no decrypted sample batch" + (": " + detail if detail else "")
+        )
+    result = unpack_samples(out_path.read_bytes())
+    if len(result) != len(items):
+        raise RuntimeError(f"video VM returned {len(result)} buffers for {len(items)} inputs")
+    return result
+
+
+def _run_vm_chunk(payload):
+    env, items, tag, log_path = payload
+    script = Path(__file__).with_name("video_vm_full.py")
+    with tempfile.TemporaryDirectory(prefix="misuzu_video_hls_") as tmp:
+        tmp_path = Path(tmp)
+        session = Path(env["session"])
+        log_file = Path(log_path) if log_path else None
+        return _run_vm_batch(
+            items,
+            session=session,
+            adam_id=env["adam_id"],
+            key_uri=env["key_uri"],
+            data_dir=env.get("data_dir"),
+            runtime_dir=env.get("runtime_dir"),
+            resume_snapshot=env.get("resume_snapshot"),
+            tmp_path=tmp_path,
+            tag=tag,
+            log_file=log_file,
+        )
+
+
 def decrypt_samples(
     samples: Sequence[bytes],
     *,
@@ -140,6 +228,7 @@ def decrypt_samples(
     runtime_dir: str | os.PathLike[str] | None = None,
     resume_snapshot: str | os.PathLike[str] | None = None,
     log_path: str | os.PathLike[str] | None = None,
+    workers: int | None = None,
 ) -> list[bytes]:
     """Run prepared NfcR buffers through the lifted pure-Python VM.
 
@@ -148,9 +237,11 @@ def decrypt_samples(
     ``adi.pb``, ``fsi.pdat`` and ``mpl_db/``).  ``adam_id`` and ``key_uri``
     select the asset and key context (for example ``skd://.../c0``).
 
-    The VM is loaded once per call.  Passing an optional decrypt-stage snapshot
-    skips the key-acquisition prefix; when omitted the complete
-    device-independent chain is executed from the loaded image.
+    The VM is loaded once per process.  Passing an optional decrypt-stage
+    snapshot skips the key-acquisition prefix; when omitted the complete
+    device-independent chain is executed from the loaded image.  Set
+    ``workers`` (or ``MISUZU_VIDEO_HLS_WORKERS``) to split large batches across
+    independent pure-Python VM processes.
     """
     items = [bytes(sample) for sample in samples]
     if not items:
@@ -158,67 +249,59 @@ def decrypt_samples(
     session = Path(session_dir).expanduser()
     if not session.is_dir():
         raise FileNotFoundError(f"video VM session directory not found: {session}")
-    script = Path(__file__).with_name("video_vm_full.py")
-    with tempfile.TemporaryDirectory(prefix="misuzu_video_hls_") as tmp:
-        tmp_path = Path(tmp)
-        in_path = tmp_path / "samples.in"
-        out_path = tmp_path / "samples.out"
-        in_path.write_bytes(pack_samples(items))
-        env = {
-            "MISUZU_VIDEO_VM_SESSION": str(session),
-            "MISUZU_VIDEO_VM_ADAM": str(adam_id),
-            "MISUZU_VIDEO_VM_URI": str(key_uri),
-            "MISUZU_VIDEO_VM_SAMPLE_BATCH": str(in_path),
-            "MISUZU_VIDEO_VM_OUT_BATCH": str(out_path),
-        }
-        if data_dir is not None:
-            env["MISUZU_VIDEO_VM_DATA"] = str(Path(data_dir).expanduser())
-        if runtime_dir is not None:
-            env["MISUZU_VIDEO_VM_RUNTIME"] = str(Path(runtime_dir).expanduser())
-        if resume_snapshot is not None:
-            env["RESUME_DRIVER"] = str(Path(resume_snapshot).expanduser())
-        old_env = {key: os.environ.get(key) for key in env}
-        os.environ.update(env)
-        log_file = Path(log_path) if log_path is not None else None
-        sink: io.TextIOBase
-        if log_file is not None:
-            log_file.parent.mkdir(parents=True, exist_ok=True)
-            sink = log_file.open("w", encoding="utf-8", errors="replace")
-        else:
-            sink = io.StringIO()
+    if workers is None:
         try:
-            with contextlib.redirect_stdout(sink), contextlib.redirect_stderr(sink):
-                runpy.run_path(str(script), run_name="__main__")
-        except Exception:
-            if isinstance(sink, io.StringIO):
-                tail = sink.getvalue()[-4000:]
-                if tail:
-                    import sys
-
-                    sys.stderr.write(tail + "\n")
-            raise
-        finally:
+            workers = int(os.environ.get("MISUZU_VIDEO_HLS_WORKERS", "1") or "1")
+        except ValueError:
+            workers = 1
+    workers = max(1, min(int(workers), len(items)))
+    if workers == 1:
+        with tempfile.TemporaryDirectory(prefix="misuzu_video_hls_") as tmp:
+            tmp_path = Path(tmp)
+            log_file = Path(log_path) if log_path is not None else None
             if log_file is not None:
-                sink.close()
-            for key, value in old_env.items():
-                if value is None:
-                    os.environ.pop(key, None)
-                else:
-                    os.environ[key] = value
-        if not out_path.exists():
-            detail = ""
-            if log_file is not None and log_file.exists():
-                detail = log_file.read_text(encoding="utf-8", errors="replace")[-1000:]
-            raise RuntimeError(
-                "video VM produced no decrypted sample batch" + (": " + detail if detail else "")
+                log_file.parent.mkdir(parents=True, exist_ok=True)
+            return _run_vm_batch(
+                items,
+                session=session,
+                adam_id=str(adam_id),
+                key_uri=str(key_uri),
+                data_dir=str(data_dir) if data_dir is not None else None,
+                runtime_dir=str(runtime_dir) if runtime_dir is not None else None,
+                resume_snapshot=str(resume_snapshot) if resume_snapshot is not None else None,
+                tmp_path=tmp_path,
+                tag="samples",
+                log_file=log_file,
             )
-        result = unpack_samples(out_path.read_bytes())
-    if len(result) != len(items):
-        raise RuntimeError(
-            f"video VM returned {len(result)} buffers for {len(items)} inputs"
-        )
-    return result
-
+    # Split into contiguous chunks; each worker independently runs the VM.
+    chunks: list[list[bytes]] = [[] for _ in range(workers)]
+    for index, item in enumerate(items):
+        chunks[index % workers].append(item)
+    base_env = {
+        "session": str(session),
+        "adam_id": str(adam_id),
+        "key_uri": str(key_uri),
+        "data_dir": str(data_dir) if data_dir is not None else None,
+        "runtime_dir": str(runtime_dir) if runtime_dir is not None else None,
+        "resume_snapshot": str(resume_snapshot) if resume_snapshot is not None else None,
+    }
+    payloads = []
+    for index, chunk in enumerate(chunks):
+        log_file = None
+        if log_path is not None:
+            base_log = Path(log_path)
+            log_file = str(base_log.with_name(f"{base_log.name}.{index}"))
+            log_file_parent = Path(log_file).parent
+            log_file_parent.mkdir(parents=True, exist_ok=True)
+        payloads.append((base_env, chunk, f"samples_{index}", log_file))
+    ctx = multiprocessing.get_context("fork") if "fork" in multiprocessing.get_all_start_methods() else None
+    with concurrent.futures.ProcessPoolExecutor(max_workers=workers, mp_context=ctx) as pool:
+        results = list(pool.map(_run_vm_chunk, payloads))
+    out: list[bytes] = [b""] * len(items)
+    for chunk_index, chunk_results in enumerate(results):
+        for sub_index, result in enumerate(chunk_results):
+            out[chunk_index + sub_index * workers] = result
+    return out
 
 def decrypt_hls_samples(
     samples: Sequence[HlsSample],
@@ -230,6 +313,7 @@ def decrypt_hls_samples(
     runtime_dir: str | os.PathLike[str] | None = None,
     resume_snapshot: str | os.PathLike[str] | None = None,
     log_path: str | os.PathLike[str] | None = None,
+    workers: int | None = None,
 ) -> list[bytes]:
     """Decrypt encrypted HLS video samples using ``senc`` subsample ranges."""
     items = [sample.sample if isinstance(sample.sample, bytes) else bytes(sample.sample) for sample in samples]
@@ -245,6 +329,7 @@ def decrypt_hls_samples(
         runtime_dir=runtime_dir,
         resume_snapshot=resume_snapshot,
         log_path=log_path,
+        workers=workers,
     )
     return [
         apply_hls_decrypted(sample, output)
