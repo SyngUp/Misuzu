@@ -62,6 +62,15 @@ class VideoHlsAdapterTests(unittest.TestCase):
         self.assertEqual(result[0][:4], bytes(range(4)))
         self.assertEqual(result[0][4:], bytes(b ^ 0x33 for b in sample.sample[4:]))
 
+    def test_subsample_buffer_pads_trailing_encrypted_block(self):
+        sample = video_hls.HlsSample(b"a" * 176, ((0, 176),))
+        buffers = video_hls._subsample_buffers(sample)
+        self.assertEqual(len(buffers), 1)
+        start, length, fake = buffers[0]
+        self.assertEqual((start, length), (0, 176))
+        self.assertEqual(len(fake), 36 + 176 + 16)
+        self.assertEqual(fake[-16:], b"\x00" * 16)
+
     def test_decrypt_hls_samples_isolates_each_subsample(self):
         raw = bytes(range(60))
         sample = video_hls.HlsSample(raw, ((5, 20), (3, 32)))
