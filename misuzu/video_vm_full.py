@@ -2276,8 +2276,14 @@ def _elf_dynamic_symbols(path):
 def _dump_extra_insns():
     out=os.environ.get('MISUZU_VIDEO_VM_DUMP_INSNS')
     if out and FALLBACK_INSNS:
-        Path(out).write_bytes(zlib.compress(pickle.dumps(FALLBACK_INSNS)))
-        print('DUMP_INSNS',len(FALLBACK_INSNS),'->',out,file=sys.stderr)
+        target=Path(out)
+        merged={}
+        if target.exists():
+            try: merged=pickle.loads(zlib.decompress(target.read_bytes()))
+            except Exception: merged={}
+        merged.update(FALLBACK_INSNS)
+        target.write_bytes(zlib.compress(pickle.dumps(merged)))
+        print('DUMP_INSNS',len(FALLBACK_INSNS),'total',len(merged),'->',out,file=sys.stderr)
 
 EXTRA_NAMES={}
 if __name__=='__main__':
@@ -2432,6 +2438,7 @@ if __name__=='__main__':
             pko=stub_malloc(16); mem_write(pko,b'\x00'*16)
             DRV_STATE.update({'stage':'getpk','sess':sess,'adam':adam,'uri':uri,'pko':pko})
             save_snap(ctx,'/tmp/vm_state_drv_init.pkl')
+            _dump_extra_insns()
             if os.environ.get('STOP_AFTER_INIT'): break
         elif stage=='getpk':
             print('GETPK start resume_pc',hex(DRV_STATE.get('resume_pc',0)),file=sys.stderr)
@@ -2447,6 +2454,7 @@ if __name__=='__main__':
             DRV_STATE.update({'stage':'decrypt','ck':ck,'ckb':ckb,'pkey_obj':pkey_obj})
             print('PKEY_OBJ',hex(pkey_obj),file=sys.stderr)
             save_snap(ctx,'/tmp/vm_state_drv_getpk.pkl')
+            _dump_extra_insns()
             if not ck: break
             if os.environ.get('STOP_AFTER_GETPK'): break
         elif stage=='decrypt':
@@ -2465,6 +2473,7 @@ if __name__=='__main__':
             print('KDCTX',hex(kdptr),hex(kdslot),hex(kd),file=sys.stderr)
             DRV_STATE.update({'stage':'nfc','pctx':pctx,'kdptr':kdptr,'kdslot':kdslot,'kd':kd})
             save_snap(ctx,'/tmp/vm_state_drv_decrypt.pkl')
+            _dump_extra_insns()
             if not kd: break
             if os.environ.get('STOP_AFTER_DECRYPT'): break
         elif stage=='nfc':
