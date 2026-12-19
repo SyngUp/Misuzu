@@ -210,6 +210,8 @@ def _c380(B, xk):
     return out
 
 def _extract_video_key(w104: list[int], b2_l: list[int]) -> bytes:
+    import struct as _struct
+
     inv = [0] * 256
     for x, y in enumerate(b2_l):
         inv[y] = x
@@ -221,10 +223,18 @@ def _extract_video_key(w104: list[int], b2_l: list[int]) -> bytes:
                 | (inv[(word >> 16) & 255] << 16)
                 | (inv[(word >> 24) & 255] << 24))
 
-    out = bytearray()
-    for k in range(4):
-        out += decode(w104[k] ^ w104[44 + k]).to_bytes(4, 'big')
-    return bytes(out)
+    first = [decode(w104[k] ^ w104[44 + k]) for k in range(4)]
+    last = [decode(w104[40 + k] ^ w104[84 + k]) for k in range(4)]
+    # The four key words may be cyclically rotated in the payload; recover the
+    # rotation by matching the encoded final round key against the standard
+    # AES-128 key schedule expansion.
+    for rot in range(4):
+        key = b''.join(first[(i - rot) % 4].to_bytes(4, 'big') for i in range(4))
+        round_keys = bytes(_aes_key_exp(key))
+        expected_last = list(_struct.unpack('>4I', round_keys[160:176]))
+        if [last[(i - rot) % 4] for i in range(4)] == expected_last:
+            return key
+    raise ValueError("extended payload does not contain a valid AES key schedule")
 
 
 def _solve_core(
