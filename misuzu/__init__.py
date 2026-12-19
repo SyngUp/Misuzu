@@ -30,7 +30,7 @@ from .pipeline import (
     build_template_bytes,
 )
 from .video_hls import HlsSample, decrypt_hls_samples, decrypt_samples as decrypt_video_samples
-from .video_kd_fast import solve as solve_video_state
+from .video_kd_fast import derive_video_key, solve as solve_video_state
 from .video_nfc_fast import decrypt_cbcs_region, solve as solve_nfc_payload
 from .tag import (
     DeviceIdentity,
@@ -65,6 +65,7 @@ __all__ = [
     "decrypt_template",
     "decrypt_video_samples",
     "solve_video_state",
+    "derive_video_key",
     "solve_nfc_payload",
     "decrypt_cbcs_region",
     "decrypt_hls_samples",

@@ -209,7 +209,28 @@ def _c380(B, xk):
         out[i ^ xk] = (B[rbx] << 24) | (B[idx0] << 16) | (B[idx2] << 8) | B[idx3]
     return out
 
-def solve(persistent_key: bytes, *, extended_payload: bytes | None = None, key1: bytes | None = None) -> tuple[int, int, bytes]:
+def _extract_video_key(w104: list[int], b2_l: list[int]) -> bytes:
+    inv = [0] * 256
+    for x, y in enumerate(b2_l):
+        inv[y] = x
+
+    def decode(word: int) -> int:
+        word &= 0xffffffff
+        return (inv[word & 255]
+                | (inv[(word >> 8) & 255] << 8)
+                | (inv[(word >> 16) & 255] << 16)
+                | (inv[(word >> 24) & 255] << 24))
+
+    out = bytearray()
+    for k in range(4):
+        out += decode(w104[k] ^ w104[44 + k]).to_bytes(4, 'big')
+    return bytes(out)
+
+
+def _solve_core(
+    persistent_key: bytes, *, extended_payload: bytes | None = None,
+    key1: bytes | None = None, need_state: bool = True,
+) -> tuple[int, int, bytes, bytes]:
     if not isinstance(persistent_key, (bytes, bytearray)):
         raise TypeError("persistent_key must be bytes or bytearray")
     pk = bytes(persistent_key)
@@ -352,6 +373,9 @@ def solve(persistent_key: bytes, *, extended_payload: bytes | None = None, key1:
         for j in range(8):
             if (x >> (7 - j)) & 1: v ^= b2[j]
         b2_l[x] = v
+    media_key = _extract_video_key(w104, b2_l)
+    if not need_state:
+        return 0, 0x63ec0db7, b"", media_key
     inv2020 = list(b1_i)
     for x in range(256): inv2020[b2_l[x]] = x
     t2251 = [_AFF[b1_l[_AFF_INV[inv2020[x]]]] for x in range(256)]
@@ -415,4 +439,37 @@ def solve(persistent_key: bytes, *, extended_payload: bytes | None = None, key1:
     struct.pack_into('<4098I', out, 0xd520, *new16k)
     out[0x11530:0x11530+448] = bytes(u608[i] ^ m608[i] for i in range(448))
     out[0x11790:0x11790+38] = b38
-    return 0, 0x63ec0db7, bytes(out)
+    return 0, 0x63ec0db7, bytes(out), media_key
+
+
+def solve(persistent_key: bytes, *, extended_payload: bytes | None = None, key1: bytes | None = None) -> tuple[int, int, bytes]:
+    """Derive the KD table block for a persistent key and optional extended payload."""
+    status, token, state, _media_key = _solve_core(
+        persistent_key, extended_payload=extended_payload, key1=key1, need_state=True,
+    )
+    return status, token, state
+
+
+def derive_video_key(
+    extended_payload: bytes,
+    *,
+    persistent_key: bytes | None = None,
+    key1: bytes | None = None,
+) -> bytes:
+    """Derive the 16-byte HLS video AES key from a 448-byte ExtendedCK payload.
+
+    The ExtendedCK payload alone determines the video media key; the optional
+    persistent-key wrapper only supplies session masks and may be omitted.
+    """
+    if not isinstance(extended_payload, (bytes, bytearray, memoryview)):
+        raise TypeError("extended_payload must be bytes-like")
+    payload = bytes(extended_payload)
+    if len(payload) != 448:
+        raise ValueError("extended_payload must be 448 bytes")
+    pk = bytes(820) if persistent_key is None else bytes(persistent_key)
+    if len(pk) != 820:
+        raise ValueError("persistent_key must be 820 bytes")
+    _status, _token, _state, media_key = _solve_core(
+        pk, extended_payload=payload, key1=key1, need_state=False,
+    )
+    return media_key
