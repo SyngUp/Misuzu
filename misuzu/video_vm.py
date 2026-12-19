@@ -816,24 +816,28 @@ def exec_ins(ctx,ins):
     if mn in ('movdqa','movdqu','movaps','movups','movapd'):
         sign=read_xmm(ctx,ops[1]); write_xmm(ctx,ops[0],sign); return addr+size,False
     if mn in ('movd','movq'):
-        w=ops[0][2] if ops[0][0]!='m' else ops[0][5]
-        # if either operand xmm
-        if ops[0][0]=='r' and isinstance(ops[0][1],tuple):
-            if ops[1][0]=='r' and isinstance(ops[1][1],tuple):
-                bs=bytes(ctx.xmm[ops[1][1][1]])
-                arr=[0]*16
-                for i in range(w): arr[i]=bs[i]
-                ctx.xmm[ops[0][1][1]]=arr
+        xw = 4 if mn=='movd' else 8
+        dest_x = ops[0][0]=='r' and isinstance(ops[0][1],tuple)
+        src_x = ops[1][0]=='r' and isinstance(ops[1][1],tuple)
+        if dest_x:
+            if src_x:
+                bs=bytes(ctx.xmm[ops[1][1][1]])[:8]
+            elif ops[1][0]=='m':
+                bs=mem_read(ea(ctx,ops[1]),xw)
             else:
-                v=rop(1,w); arr=[0]*16
-                for i in range(w): arr[i]=(v>>(8*i))&0xff
-                ctx.xmm[ops[0][1][1]]=arr
+                v=rop(1,xw)&((1<<(8*xw))-1)
+                bs=v.to_bytes(xw,'little')
+            arr=[0]*16
+            for i,b in enumerate(bs[:16]): arr[i]=b
+            ctx.xmm[ops[0][1][1]]=arr
         else:
-            if ops[1][0]=='r' and isinstance(ops[1][1],tuple):
+            if src_x:
                 bs=bytes(ctx.xmm[ops[1][1][1]])
-                v=int.from_bytes(bs[:w],'little'); wop(0,v,w)
+                v=int.from_bytes(bs[:xw],'little')
             else:
-                v=rop(1,w); wop(0,v,w)
+                v=rop(1,xw)
+            if ops[0][0]=='m': wop(0,v,xw)
+            else: wop(0,v,ops[0][2])
         return addr+size,False
     if mn=='movss':
         if ops[0][0]=='r' and isinstance(ops[0][1],tuple):
@@ -881,7 +885,10 @@ def exec_ins(ctx,ins):
     if mn in simdm:
         a=read_xmm(ctx,ops[0]); b=read_xmm(ctx,ops[1]); write_xmm(ctx,ops[0],simdm[mn](a,b)); return addr+size,False
     if mn in ('pextrq','pextrd','pextrb'):
-        imm=ops[2][1]&0xff; w={ 'pextrq':8,'pextrd':4,'pextrb':1}[mn]; bs=read_xmm(ctx,ops[1]); v=_u(bs,imm*w,w); wop(0,v,w); return addr+size,False
+        imm=ops[2][1]&0xff; w={ 'pextrq':8,'pextrd':4,'pextrb':1}[mn]; bs=read_xmm(ctx,ops[1]); v=_u(bs,imm*w,w)
+        if mn=='pextrb' and ops[0][0]=='r': wop(0,v&0xff,ops[0][2])
+        else: wop(0,v,w)
+        return addr+size,False
     if mn in ('pinsrw','pinsrd','pinsrb'):
         imm=ops[2][1]&0xff; w={'pinsrw':2,'pinsrd':4,'pinsrb':1}[mn]; bs=bytearray(read_xmm(ctx,ops[0])); v=rop(1,w); _p(bs,imm*w,w,v); write_xmm(ctx,ops[0],bytes(bs)); return addr+size,False
     if mn=='shufps':

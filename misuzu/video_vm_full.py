@@ -3,7 +3,7 @@ import threading
 import os, struct, time, zlib, pickle, sys, re
 from pathlib import Path
 from dataclasses import dataclass
-DATA=Path('/tmp/fullvm_data')
+DATA=Path(os.environ.get('MISUZU_VIDEO_VM_DATA','/tmp/fullvm_data'))
 PAGE=0x1000
 print('loading data...', file=sys.stderr)
 INSNS=pickle.loads(zlib.decompress((DATA/'insns.z').read_bytes()))
@@ -861,24 +861,28 @@ def exec_ins(ctx,ins):
     if mn in ('movdqa','movdqu','movaps','movups','movapd','movupd'):
         sign=read_xmm(ctx,ops[1]); write_xmm(ctx,ops[0],sign); return addr+size,False
     if mn in ('movd','movq'):
-        w=ops[0][2] if ops[0][0]!='m' else ops[0][5]
-        # if either operand xmm
-        if ops[0][0]=='r' and isinstance(ops[0][1],tuple):
-            if ops[1][0]=='r' and isinstance(ops[1][1],tuple):
-                bs=bytes(ctx.xmm[ops[1][1][1]])
-                arr=[0]*16
-                for i in range(w): arr[i]=bs[i]
-                ctx.xmm[ops[0][1][1]]=arr
+        xw = 4 if mn=='movd' else 8
+        dest_x = ops[0][0]=='r' and isinstance(ops[0][1],tuple)
+        src_x = ops[1][0]=='r' and isinstance(ops[1][1],tuple)
+        if dest_x:
+            if src_x:
+                bs=bytes(ctx.xmm[ops[1][1][1]])[:8]
+            elif ops[1][0]=='m':
+                bs=mem_read(ea(ctx,ops[1]),xw)
             else:
-                v=rop(1,w); arr=[0]*16
-                for i in range(w): arr[i]=(v>>(8*i))&0xff
-                ctx.xmm[ops[0][1][1]]=arr
+                v=rop(1,xw)&((1<<(8*xw))-1)
+                bs=v.to_bytes(xw,'little')
+            arr=[0]*16
+            for i,b in enumerate(bs[:16]): arr[i]=b
+            ctx.xmm[ops[0][1][1]]=arr
         else:
-            if ops[1][0]=='r' and isinstance(ops[1][1],tuple):
+            if src_x:
                 bs=bytes(ctx.xmm[ops[1][1][1]])
-                v=int.from_bytes(bs[:w],'little'); wop(0,v,w)
+                v=int.from_bytes(bs[:xw],'little')
             else:
-                v=rop(1,w); wop(0,v,w)
+                v=rop(1,xw)
+            if ops[0][0]=='m': wop(0,v,xw)
+            else: wop(0,v,ops[0][2])
         return addr+size,False
     if mn=='movsd':
         if ops[0][0]=='r' and isinstance(ops[0][1],tuple):
@@ -964,9 +968,13 @@ def exec_ins(ctx,ins):
     if mn=='pmovmskb':
         a=read_xmm(ctx,ops[1]); wop(0,pmovmskb(a),4); return addr+size,False
     if mn=='pextrw':
-        imm=ops[2][1]&0xff; bs=read_xmm(ctx,ops[1]); v=_u(bs,(imm%8)*2,2); wop(0,v,4); return addr+size,False
+        imm=ops[2][1]&0xff; bs=read_xmm(ctx,ops[1]); v=_u(bs,(imm%8)*2,2)
+        wop(0,v,2 if ops[0][0]=='m' else ops[0][2]); return addr+size,False
     if mn in ('pextrq','pextrd','pextrb'):
-        imm=ops[2][1]&0xff; w={ 'pextrq':8,'pextrd':4,'pextrb':1}[mn]; bs=read_xmm(ctx,ops[1]); v=_u(bs,imm*w,w); wop(0,v,w); return addr+size,False
+        imm=ops[2][1]&0xff; w={ 'pextrq':8,'pextrd':4,'pextrb':1}[mn]; bs=read_xmm(ctx,ops[1]); v=_u(bs,imm*w,w)
+        if mn=='pextrb' and ops[0][0]=='r': wop(0,v&0xff,ops[0][2])
+        else: wop(0,v,w)
+        return addr+size,False
     if mn in ('pinsrw','pinsrd','pinsrb'):
         imm=ops[2][1]&0xff; w={'pinsrw':2,'pinsrd':4,'pinsrb':1}[mn]; bs=bytearray(read_xmm(ctx,ops[0])); v=rop(1,w); _p(bs,imm*w,w,v); write_xmm(ctx,ops[0],bytes(bs)); return addr+size,False
     if mn=='shufps':
@@ -1005,6 +1013,8 @@ def ret_val(ctx,v=0):
 # ---------------- stubs ----------------
 STACK_STR={"used":0}
 VFD_NAMES={}
+HOST_FP={}
+HOST_FP_NEXT=[1]
 MMAP_NEXT=[0x730000000000]
 MMAPS={}
 CURL_STATE={}
@@ -1197,35 +1207,35 @@ def dispatch_extra(ctx,pc):
     if name=='url_error_zero':
         p=stub_malloc(16); mem_write(p,b'\x00'*16); return ret_val(ctx,p)
     if name=='url_response_fake':
-        if not FAKE:
-            jp=None
-            if os.environ.get('MISUZU_FPS_INJECT','0')=='1':
-                jp=Path(os.environ.get('MISUZU_FPS_REPLY','/tmp/fps_c0_reply.json')).read_bytes()
-            else:
-                cands=[(k,v) for k,v in CURL_STATE.items() if v.get('url')]
-                if cands:
-                    st=max(cands,key=lambda kv:kv[0])[1]
-                    url=st['url'].decode('utf-8','replace')
-                    hdrs=[]; node=st.get('headers',0)
-                    for _ in range(1000):
-                        if not node: break
-                        hdrs.append(read_cstr(mem_u(node,8),8192).decode('latin1')); node=mem_u(node+8,8)
-                    method='POST' if st.get('post') else 'GET'
-                    b=b''; pf=st.get('postfields',0); sz=st.get('postfieldsize',0)
-                    if pf and sz: b=mem_read(pf,sz)
-                    Path('/tmp/vm_fps_req.bin').write_bytes(b)
-                    stt,rh,rb=HTTP_HANDLER(url,method,hdrs,b)
-                    print('LIVE_FPS',stt,len(rb),rb[:80],file=sys.stderr)
-                    if stt==200 and rb: jp=rb
-            if jp is None: jp=Path(os.environ.get('MISUZU_FPS_REPLY','/tmp/fps_c0_reply.json')).read_bytes()
-            FAKE['json_ptr']=stub_malloc(len(jp)); mem_write(FAKE['json_ptr'],jp); FAKE['json_len']=len(jp)
-            fo=stub_malloc(0x40); mem_write(fo,b'\x00'*0x40)
-            fd=stub_malloc(0x30); mem_write(fd,b'\x00'*0x30); mem_w(fd+8,8,len(jp)); mem_w(fd+0x18,8,FAKE['json_ptr'])
-            fh=stub_malloc(0x40); mem_write(fh,b'\x00'*0x40); mem_w(fh+0x30,8,fd)
-            rs=stub_malloc(16); mem_w(rs,8,fo); mem_w(rs+8,8,0)
-            us=stub_malloc(16); mem_w(us,8,fh); mem_w(us+8,8,0)
-            FAKE.update({'resp_sp':rs,'under_sp':us,'active':True})
-            print('FAKE_URLRESP',hex(rs),hex(us),len(jp),file=sys.stderr)
+        jp=None
+        if os.environ.get('MISUZU_FPS_INJECT','0')=='1':
+            jp=Path(os.environ.get('MISUZU_FPS_REPLY','/tmp/fps_c0_reply.json')).read_bytes()
+        else:
+            cands=[(k,v) for k,v in CURL_STATE.items() if v.get('url')]
+            if cands:
+                st=max(cands,key=lambda kv:kv[0])[1]
+                url=st['url'].decode('utf-8','replace')
+                hdrs=[]; node=st.get('headers',0)
+                for _ in range(1000):
+                    if not node: break
+                    hdrs.append(read_cstr(mem_u(node,8),8192).decode('latin1')); node=mem_u(node+8,8)
+                method='POST' if st.get('post') else 'GET'
+                b=b''; pf=st.get('postfields',0); sz=st.get('postfieldsize',0)
+                if pf and sz: b=mem_read(pf,sz)
+                if 'music/fps' in url: Path('/tmp/vm_fps_req.bin').write_bytes(b)
+                stt,rh,rb=HTTP_HANDLER(url,method,hdrs,b)
+                print('LIVE_HTTP',url,stt,len(rb),rb[:80],file=sys.stderr)
+                if rb: jp=rb
+        if jp is None: jp=Path(os.environ.get('MISUZU_FPS_REPLY','/tmp/fps_c0_reply.json')).read_bytes()
+        FAKE.clear()
+        FAKE['json_ptr']=stub_malloc(len(jp)); mem_write(FAKE['json_ptr'],jp); FAKE['json_len']=len(jp)
+        fo=stub_malloc(0x40); mem_write(fo,b'\x00'*0x40)
+        fd=stub_malloc(0x30); mem_write(fd,b'\x00'*0x30); mem_w(fd+8,8,len(jp)); mem_w(fd+0x18,8,FAKE['json_ptr'])
+        fh=stub_malloc(0x40); mem_write(fh,b'\x00'*0x40); mem_w(fh+0x30,8,fd)
+        rs=stub_malloc(16); mem_w(rs,8,fo); mem_w(rs+8,8,0)
+        us=stub_malloc(16); mem_w(us,8,fh); mem_w(us+8,8,0)
+        FAKE.update({'resp_sp':rs,'under_sp':us,'active':True})
+        print('FAKE_URLRESP',hex(rs),hex(us),len(jp),file=sys.stderr)
         return ret_val(ctx,FAKE['resp_sp'])
     if name=='underlying_fake':
         return ret_val(ctx,FAKE['under_sp'])
@@ -1307,8 +1317,8 @@ def dispatch_stub(ctx,pc):
             struct.pack_into('<Q',b,104,int(st.st_ctime)); struct.pack_into('<Q',b,112,getattr(st,'st_ctime_ns',0)%10**9)
             return bytes(b)
         if name in ('open','open64','__open_2','__openat_2'):
-            if name=='__openat_2': path=cstr(1).decode('utf-8','replace'); flags=arg(2)
-            else: path=cstr(0).decode('utf-8','replace'); flags=arg(1) if name.startswith('__open') else arg(1)
+            if name=='__openat_2': path=cstr(1); flags=arg(2)
+            else: path=cstr(0); flags=arg(1) if name.startswith('__open') else arg(1)
             try: fd=os.open(path,flags,0o600)
             except OSError as e: fd=-e.errno
             return ret_val(ctx,fd&0xffffffffffffffff)
@@ -1328,7 +1338,7 @@ def dispatch_stub(ctx,pc):
             try: st=os.fstat(arg(0)); mem_write(arg(1),_fill_stat(st)); return ret_val(ctx,0)
             except OSError as e: return ret_val(ctx,(-e.errno)&0xffffffffffffffff)
         if name in ('stat','lstat','stat64','lstat64'):
-            try: st=os.stat(cstr(0).decode('utf-8','replace')) if name.startswith('stat') else os.lstat(cstr(0).decode('utf-8','replace')); mem_write(arg(1),_fill_stat(st)); return ret_val(ctx,0)
+            try: pth=cstr(0); st=os.stat(pth) if name.startswith('stat') else os.lstat(pth); mem_write(arg(1),_fill_stat(st)); return ret_val(ctx,0)
             except OSError as e: return ret_val(ctx,(-e.errno)&0xffffffffffffffff)
         if name in ('fstatat','fstatat64','newfstatat'):
             try: st=os.stat(cstr(1).decode('utf-8','replace')); mem_write(arg(2),_fill_stat(st)); return ret_val(ctx,0)
@@ -1343,18 +1353,18 @@ def dispatch_stub(ctx,pc):
             try: n=os.pwrite(arg(0),mem_read(arg(1),arg(2)),arg(3)); return ret_val(ctx,n)
             except OSError as e: return ret_val(ctx,(-e.errno)&0xffffffffffffffff)
         if name in ('access','faccessat'):
-            path=cstr(1).decode('utf-8','replace') if name=='faccessat' else cstr(0).decode('utf-8','replace')
+            path=cstr(1) if name=='faccessat' else cstr(0)
             mode=arg(2) if name=='faccessat' else arg(1)
             return ret_val(ctx,0 if os.access(path,mode) else 0xffffffffffffffff)
         if name in ('mkdir',):
-            try: os.mkdir(cstr(0).decode('utf-8','replace'),arg(1)); return ret_val(ctx,0)
+            try: os.mkdir(cstr(0),arg(1)); return ret_val(ctx,0)
             except FileExistsError: return ret_val(ctx,0)
             except OSError as e: return ret_val(ctx,(-e.errno)&0xffffffffffffffff)
         if name in ('unlink','remove'):
-            try: os.unlink(cstr(0).decode('utf-8','replace')); return ret_val(ctx,0)
+            try: os.unlink(cstr(0)); return ret_val(ctx,0)
             except OSError as e: return ret_val(ctx,(-e.errno)&0xffffffffffffffff)
         if name in ('rename',):
-            try: os.rename(cstr(0).decode('utf-8','replace'),cstr(1).decode('utf-8','replace')); return ret_val(ctx,0)
+            try: os.rename(cstr(0),cstr(1)); return ret_val(ctx,0)
             except OSError as e: return ret_val(ctx,(-e.errno)&0xffffffffffffffff)
         if name in ('fsync','fdatasync'):
             try: os.fsync(arg(0)); return ret_val(ctx,0)
@@ -1688,63 +1698,94 @@ def dispatch_stub(ctx,pc):
             if name=='printf':
                 fmt=read_cstr(arg(0),1<<20); data=fmt_string(fmt,1); print('OUT:',data.decode('utf-8','replace'),end='',file=sys.stdout); return ret_val(ctx,len(data))
             if name=='fprintf':
-                fmt=read_cstr(arg(1),1<<20); data=fmt_string(fmt,2); return ret_val(ctx,len(data))
+                fmt=read_cstr(arg(1),1<<20); data=fmt_string(fmt,2); fp=arg(0)
+                st=HOST_FP.get(fp)
+                if st:
+                    try: os.write(st['fd'],data)
+                    except OSError: pass
+                return ret_val(ctx,len(data))
             if name=='fputs':
-                s=cstr(0); fp=arg(1); return ret_val(ctx,len(s))
+                sb=cstr(0); fp=arg(1)
+                st=HOST_FP.get(fp)
+                if st:
+                    try: os.write(st['fd'],sb)
+                    except OSError: pass
+                return ret_val(ctx,len(sb))
             if name=='perror':
                 s=cstr(0); print('PERROR',s,file=sys.stderr); return ret_val(ctx,0)
         if name in ('fopen','fopen64'):
-            path=cstr(0).decode('utf-8','replace'); mode=cstr(1)
-            if b'r' in mode: flags=os.O_RDONLY
-            else: flags=os.O_RDWR
-            if b'w' in mode: flags|=0x200|os.O_CREAT
-            if b'a' in mode: flags|=os.O_APPEND
-            fd=VFS.open(path,flags)
-            # use fd+0x100000 as FILE*
-            return ret_val(ctx,0x650000000000+fd)
+            path=cstr(0); mode=cstr(1)
+            flags=os.O_RDONLY
+            if b'+' in mode: flags=os.O_RDWR
+            if b'w' in mode: flags=(os.O_RDWR if b'+' in mode else os.O_WRONLY)|os.O_CREAT|0x200
+            elif b'a' in mode: flags=(os.O_RDWR if b'+' in mode else os.O_WRONLY)|os.O_CREAT|os.O_APPEND
+            try: fd=os.open(path,flags,0o600)
+            except OSError: return ret_val(ctx,0)
+            ptr=0x650000000000+HOST_FP_NEXT[0]; HOST_FP_NEXT[0]+=1
+            HOST_FP[ptr]={'fd':fd,'eof':False}
+            return ret_val(ctx,ptr)
         if name in ('fclose',):
-            fp=arg(0); fd=fp-0x650000000000 if fp>=0x650000000000 else -1
-            VFS.close(fd); return ret_val(ctx,0)
+            fp=arg(0); st=HOST_FP.pop(fp,None)
+            if st:
+                try: os.close(st['fd'])
+                except OSError: pass
+            return ret_val(ctx,0)
         if name in ('fileno',):
-            fp=arg(0); return ret_val(ctx,fp-0x650000000000)
+            fp=arg(0); st=HOST_FP.get(fp); return ret_val(ctx,st['fd'] if st else -1)
         if name in ('fread',):
-            buf=arg(0); sz=arg(1); cnt=arg(2); fp=arg(3); fd=fp-0x650000000000 if fp>=0x650000000000 else -1
-            data=VFS.read(fd,sz*cnt); mem_write(buf,data); return ret_val(ctx,len(data)//sz if sz else 0)
+            buf=arg(0); sz=arg(1); cnt=arg(2); fp=arg(3); st=HOST_FP.get(fp)
+            if not st: return ret_val(ctx,0)
+            data=os.read(st['fd'],sz*cnt) if sz*cnt>0 else b''
+            if not data: st['eof']=True
+            else: mem_write(buf,data)
+            return ret_val(ctx,len(data)//sz if sz else 0)
         if name in ('fwrite',):
-            buf=arg(0); sz=arg(1); cnt=arg(2); fp=arg(3); fd=fp-0x650000000000 if fp>=0x650000000000 else -1
-            n=VFS.write(fd,mem_read(buf,sz*cnt)); return ret_val(ctx,n//sz if sz else 0)
+            buf=arg(0); sz=arg(1); cnt=arg(2); fp=arg(3); st=HOST_FP.get(fp)
+            if not st: return ret_val(ctx,0)
+            try: n=os.write(st['fd'],mem_read(buf,sz*cnt)) if sz*cnt>0 else 0
+            except OSError: n=0
+            return ret_val(ctx,n//sz if sz else 0)
         if name in ('fseek',):
-            fp=arg(0); off=arg(1); whence=arg(2); fd=fp-0x650000000000 if fp>=0x650000000000 else -1
-            f=VFS.fds.get(fd)
-            if f:
-                if whence==0: f.pos=off
-                elif whence==1: f.pos+=off
-                elif whence==2: f.pos=len(f.data)+off
+            fp=arg(0); off=arg(1); whence=arg(2); st=HOST_FP.get(fp)
+            if off>=1<<63: off-=1<<64
+            if st:
+                st['eof']=False
+                try: os.lseek(st['fd'],off,whence)
+                except OSError: return ret_val(ctx,-1)
             return ret_val(ctx,0)
         if name in ('ftell','ftello'):
-            fp=arg(0); fd=fp-0x650000000000 if fp>=0x650000000000 else -1; f=VFS.fds.get(fd); return ret_val(ctx,f.pos if f else -1)
-        if name in ('fseeko',):
-            return ret_val(ctx,0)
+            fp=arg(0); st=HOST_FP.get(fp)
+            if not st: return ret_val(ctx,-1)
+            try: return ret_val(ctx,os.lseek(st['fd'],0,1))
+            except OSError: return ret_val(ctx,-1)
         if name in ('feof',):
-            return ret_val(ctx,0)
+            fp=arg(0); st=HOST_FP.get(fp); return ret_val(ctx,1 if (st and st['eof']) else 0)
         if name in ('fflush',):
             return ret_val(ctx,0)
         if name in ('fgets',):
-            buf=arg(0); n=arg(1); fp=arg(2); fd=fp-0x650000000000 if fp>=0x650000000000 else -1
-            f=VFS.fds.get(fd)
-            if not f: return ret_val(ctx,0)
-            data=bytes(f.data[f.pos:f.pos+max(0,n-1)]); f.pos+=len(data)
-            idx=data.find(b'\n')
-            if idx>=0: data=data[:idx+1]; f.pos-=len(bytes(f.data[f.pos-len(data):f.pos]))-len(data)
-            mem_write(buf,data+b'\0'); return ret_val(ctx,buf if data else 0)
+            buf=arg(0); n=arg(1); fp=arg(2); st=HOST_FP.get(fp)
+            if not st or n<=0: return ret_val(ctx,0)
+            data=bytearray()
+            while len(data)<n-1:
+                try: ch=os.read(st['fd'],1)
+                except OSError: ch=b''
+                if not ch: st['eof']=True; break
+                data+=ch
+                if ch==b'\n': break
+            if not data: return ret_val(ctx,0)
+            mem_write(buf,bytes(data)+b'\0'); return ret_val(ctx,buf)
         if name in ('getc','fgetc'):
-            fp=arg(0); fd=fp-0x650000000000 if fp>=0x650000000000 else -1; f=VFS.fds.get(fd)
-            if not f or f.pos>=len(f.data): return ret_val(ctx,0xffffffffffffffff)
-            v=f.data[f.pos]; f.pos+=1; return ret_val(ctx,v)
+            fp=arg(0); st=HOST_FP.get(fp)
+            if not st: return ret_val(ctx,0xffffffffffffffff)
+            try: ch=os.read(st['fd'],1)
+            except OSError: ch=b''
+            if not ch: st['eof']=True; return ret_val(ctx,0xffffffffffffffff)
+            return ret_val(ctx,ch[0])
         if name in ('putc','fputc'):
-            c=arg(0)&0xff
-            fp=arg(1)
-            if fp==0x650000000002: sys.stdout.write(chr(c)); sys.stdout.flush()
+            c=arg(0)&0xff; fp=arg(1); st=HOST_FP.get(fp)
+            if st:
+                try: os.write(st['fd'],bytes([c]))
+                except OSError: pass
             return ret_val(ctx,c)
         if name in ('__open_2',):
             path=cstr(0).decode('utf-8','replace'); flags=arg(1); return ret_val(ctx,VFS.open(path,flags))
@@ -2192,6 +2233,42 @@ def run_start(entry, regs, ret_sentinel=0x640000000000, max_steps=20000000, ctx=
     print('DONE steps',steps,'blocks',blocks,'pc',hex(pc),'rax',hex(ctx.r[0]),'rdx',hex(ctx.r[2]),'time',time.time()-t)
     return ctx
 
+def _elf_dynamic_symbols(path):
+    """Return (value, name) for defined entries in an ELF64 dynamic symbol table."""
+    try:
+        data=Path(path).read_bytes()
+    except OSError:
+        return []
+    if len(data)<0x40 or data[:4]!=b'\x7fELF' or data[4]!=2:
+        return []
+    e_shoff=struct.unpack_from('<Q',data,0x28)[0]
+    e_shentsize=struct.unpack_from('<H',data,0x3a)[0]
+    e_shnum=struct.unpack_from('<H',data,0x3c)[0]
+    if not e_shoff or not e_shnum or e_shentsize<64:
+        return []
+    secs=[]
+    for i in range(e_shnum):
+        off=e_shoff+i*e_shentsize
+        if off+64>len(data): break
+        name,typ,flags,addr,soff,size,link,info,align,entsize=struct.unpack_from('<IIQQQQIIQQ',data,off)
+        secs.append((typ,soff,size,link,entsize))
+    out=[]
+    for typ,soff,size,link,entsize in secs:
+        if typ!=11: continue  # SHT_DYNSYM
+        if link>=len(secs): continue
+        _,str_off,str_size,_,_=secs[link]
+        if str_off+str_size>len(data): continue
+        step=entsize or 24
+        for off in range(soff,soff+size,step):
+            if off+24>len(data): break
+            st_name,st_info,st_other,st_shndx,st_value,st_size=struct.unpack_from('<IBBHQQ',data,off)
+            if st_shndx==0 or st_name>=str_size: continue
+            end=data.find(b'\x00',str_off+st_name,str_off+str_size)
+            if end<0: continue
+            nm=data[str_off+st_name:end].decode('utf-8','replace')
+            out.append((st_value,nm))
+    return out
+
 EXTRA_NAMES={}
 if __name__=='__main__':
     base=None
@@ -2248,16 +2325,46 @@ if __name__=='__main__':
         base+0x17510:'embedded_dlopen', base+0x175a0:'embedded_update_ld_library_path',
         base+0x17800:'embedded_set_hook_callback', base+0x17400:'embedded_loader_init_path',
     })
+    # intercept libc / libm / libhybris hook function entries with our stubs
+    try:
+        stub_names_set=set(STUB_NAMES.values())
+        path_base={}
+        for l in Path('/tmp/base_load/maps.txt').read_text().splitlines():
+            p=l.split()
+            if len(p)>=4 and p[3].startswith('/'):
+                a=int(p[0],16)
+                if p[3] not in path_base or a<path_base[p[3]]: path_base[p[3]]=a
+        cnt=0
+        for path,base0 in path_base.items():
+            bn=Path(path).name
+            if not Path(path).is_file(): continue
+            if bn in ('libc.so.6','libc.so','libm.so.6','libm.so','libpthread.so.0'):
+                for val,nm in _elf_dynamic_symbols(path):
+                    nm=nm.split('@')[0]
+                    if nm in stub_names_set:
+                        STUB_NAMES[base0+val]=nm; cnt+=1
+            elif bn=='libhybris-core.so':
+                for val,nm in _elf_dynamic_symbols(path):
+                    nm=nm.split('@')[0]
+                    if nm.startswith('_hybris_hook_'):
+                        hn=nm[len('_hybris_hook_'):]
+                        if hn in stub_names_set:
+                            STUB_NAMES[base0+val]=hn; cnt+=1
+    except Exception as e:
+        print('libc/hybris intercept err',e,file=sys.stderr)
     entry=base+0x25800
     STACK_BASE=0x6f0000000000; STACK_TOP=STACK_BASE+0x200000; sp=STACK_TOP-0x1000
     def wstr(addr,s): mem_write(addr,s.encode()+b'\0'); return addr
-    rt='/home/lyjw/native-lite-test/runtime'; ses='/tmp/vminput'; lib64=rt+'/rootfs/system/lib64'
+    rt=os.environ.get('MISUZU_VIDEO_VM_RUNTIME','/home/lyjw/native-lite-test/runtime')
+    ses=os.environ.get('MISUZU_VIDEO_VM_SESSION','/tmp/vminput'); lib64=rt+'/rootfs/system/lib64'
+    try: aid=Path(ses,'ANDROID_ID').read_text().strip()
+    except OSError: aid='ef59b47828c7ae6b'
     # load session files recursively into VFS (basename keys)
     vf={}
     for fp in Path(ses).rglob('*'):
         if fp.is_file(): vf[fp.name]=fp.read_bytes()
     VFS.reset(vf)
-    p_base=wstr(sp+0x100,ses); p_lib=wstr(sp+0x200,lib64); p_dev=wstr(sp+0x300,'Music/5.0.2/Android/10/Pixel 8/7663314/en-US/en-US/ef59b47828c7ae6b')
+    p_base=wstr(sp+0x100,ses); p_lib=wstr(sp+0x200,lib64); p_dev=wstr(sp+0x300,'Music/5.0.2/Android/10/Pixel 8/7663314/en-US/en-US/'+aid)
     cfgp=sp+0x80
     for i,v in enumerate([p_base,p_lib,0,0,p_dev,0,0,0,0,0]): mem_w(cfgp+8*i,8,v)
     ret=0x640000000000; mem_w(sp,8,ret)
@@ -2291,6 +2398,8 @@ if __name__=='__main__':
         entry=d['pc']; print('RESUMED DRIVER',DRV_STATE,'pc',hex(entry),file=sys.stderr)
         if entry:
             DRV_STATE['resume_pc']=entry
+        else:
+            DRV_STATE.pop('resume_pc',None)
     else:
         if os.environ.get('LOAD_STATE'):
             ctx,d=load_snap(os.environ['LOAD_STATE'])
@@ -2301,15 +2410,15 @@ if __name__=='__main__':
                 ctx=run_start(entry,{},ret,max_steps=int(os.environ.get('MAXSTEPS','20000000')),ctx=ctx)
                 DRV_STATE.clear(); DRV_STATE['stage']='init'
         else:
-            ctx=run_start(entry,regs,ret,max_steps=int(os.environ.get('MAXSTEPS','20000000')))
+            ctx=run_start(entry,regs,ret,max_steps=int(os.environ.get('MAXSTEPS','500000000')))
             DRV_STATE.clear(); DRV_STATE['stage']='init'
     if ctx is None: raise SystemExit(1)
     while True:
         stage=DRV_STATE.get('stage')
         if stage=='init':
             print('INIT rax',hex(ctx.r[0]),file=sys.stderr)
-            sess=nested_call(ctx,base+0x22820,[])
-            adam=make_cstr(b'1718892420'); uri=make_cstr(b'skd://itunes.apple.com/p828454411/c0')
+            sess=nested_call(ctx,base+0x22820,[]); DRV_STATE.pop('resume_pc',None)
+            adam=make_cstr(os.environ.get('MISUZU_VIDEO_VM_ADAM','1718892420').encode()); uri=make_cstr(os.environ.get('MISUZU_VIDEO_VM_URI','skd://itunes.apple.com/p828454411/c0').encode())
             pko=stub_malloc(16); mem_write(pko,b'\x00'*16)
             DRV_STATE.update({'stage':'getpk','sess':sess,'adam':adam,'uri':uri,'pko':pko})
             save_snap(ctx,'/tmp/vm_state_drv_init.pkl')
@@ -2321,7 +2430,7 @@ if __name__=='__main__':
                 ctx=run_start(rpc,{},0x641000000000,max_steps=500000000,ctx=ctx)
                 ck=ctx.r[0]; DRV_STATE['stage']='getpk'; save_snap(ctx,'/tmp/vm_state_drv_getpk.pkl') if False else None
             else:
-                ck=nested_call(ctx,base+0x1d730,[DRV_STATE['adam'],DRV_STATE['uri'],DRV_STATE['pko']])
+                ck=nested_call(ctx,base+0x1d730,[DRV_STATE['adam'],DRV_STATE['uri'],DRV_STATE['pko']]); DRV_STATE.pop('resume_pc',None)
             ckb=read_cstr(ck,1<<20) if ck else b''
             print('GETPK ck',hex(ck),len(ckb),ckb[:32],file=sys.stderr)
             pkey_obj=mem_u(DRV_STATE['pko'],8) if DRV_STATE.get('pko') else 0
@@ -2337,18 +2446,23 @@ if __name__=='__main__':
                 st=make_stdstring(DRV_STATE['ckb']); cout=stub_malloc(16); mem_write(cout,b'\x00'*16)
                 DRV_STATE['decrypt_cout']=cout; DRV_STATE['decrypt_st']=st
                 pkarg=DRV_STATE.get('pkey_obj') or st
-                nested_call(ctx,base+0x22970,[cout,DRV_STATE['sess'],pkarg])
+                nested_call(ctx,base+0x22970,[cout,DRV_STATE['sess'],pkarg]); DRV_STATE.pop('resume_pc',None)
             cout=DRV_STATE.get('decrypt_cout',0)
             pctx=mem_u(cout,8) if cout else 0; print('PCTX',hex(pctx),file=sys.stderr)
             kdptr=nested_call(ctx,base+0x22b40,[pctx]) if pctx else 0
-            kd=mem_u(kdptr,8) if kdptr else 0
-            print('KDCTX',hex(kdptr),hex(kd),file=sys.stderr)
-            DRV_STATE.update({'stage':'nfc','pctx':pctx,'kdptr':kdptr,'kd':kd})
+            kdslot=mem_u(kdptr,8) if kdptr else 0
+            kd=mem_u(kdslot,4) if kdslot else 0
+            print('KDCTX',hex(kdptr),hex(kdslot),hex(kd),file=sys.stderr)
+            DRV_STATE.update({'stage':'nfc','pctx':pctx,'kdptr':kdptr,'kdslot':kdslot,'kd':kd})
             save_snap(ctx,'/tmp/vm_state_drv_decrypt.pkl')
             if not kd: break
             if os.environ.get('STOP_AFTER_DECRYPT'): break
         elif stage=='nfc':
-            try: sample=Path('/tmp/mv_v_sample1.bin').read_bytes()
+            kdptr=DRV_STATE.get('kdptr',0)
+            if kdptr and DRV_STATE.get('kdslot') is None:
+                slot=mem_u(kdptr,8); token=mem_u(slot,4) if slot else 0
+                DRV_STATE['kdslot']=slot; DRV_STATE['kd']=token
+            try: sample=Path(os.environ.get('MISUZU_VIDEO_VM_SAMPLE','/tmp/mv_v_sample1.bin')).read_bytes()
             except Exception: sample=b''
             if DRV_STATE.get('resume_pc'):
                 rpc=DRV_STATE.pop('resume_pc'); ctx=run_start(rpc,{},0x641000000000,max_steps=500000000,ctx=ctx)
@@ -2356,7 +2470,7 @@ if __name__=='__main__':
             else:
                 inp=stub_malloc(len(sample)); mem_write(inp,sample); outp=stub_malloc(len(sample)); mem_write(outp,b'\x00'*len(sample))
                 DRV_STATE['nfc_inp']=inp; DRV_STATE['nfc_outp']=outp
-                rc=nested_call(ctx,base+0x22b80,[DRV_STATE['kd'],4,inp,outp,len(sample)])
+                rc=nested_call(ctx,base+0x22b80,[DRV_STATE['kd'],4,inp,outp,len(sample)]); DRV_STATE.pop('resume_pc',None)
             outb=mem_read(outp,len(sample)); Path('/tmp/vm_sample1_out.bin').write_bytes(outb)
             print('NFC rc',hex(rc),'outlen',len(outb),'head',outb[:24].hex(),file=sys.stderr)
             DRV_STATE['stage']='done'; save_snap(ctx,'/tmp/vm_state_drv_done.pkl')
