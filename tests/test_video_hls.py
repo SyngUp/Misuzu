@@ -62,6 +62,36 @@ class VideoHlsAdapterTests(unittest.TestCase):
         self.assertEqual(result[0][:4], bytes(range(4)))
         self.assertEqual(result[0][4:], bytes(b ^ 0x33 for b in sample.sample[4:]))
 
+    def test_parallel_workers_preserve_order(self):
+        items = [b"a", b"b", b"c", b"d", b"e"]
+
+        class FakePool:
+            def __init__(self, *args, **kwargs):
+                pass
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+            def map(self, func, payloads):
+                return [func(payload) for payload in payloads]
+
+        with mock.patch.object(video_hls, "_run_vm_batch", side_effect=lambda chunk, **kw: chunk), \
+             mock.patch.object(video_hls, "_run_vm_chunk", side_effect=lambda payload: [x.upper() for x in payload[1]]), \
+             mock.patch.object(video_hls.concurrent.futures, "ProcessPoolExecutor", FakePool), \
+             mock.patch.object(video_hls.multiprocessing, "get_all_start_methods", return_value=["fork"]), \
+             mock.patch.object(video_hls.multiprocessing, "get_context", return_value=None):
+            out = video_hls.decrypt_samples(
+                items,
+                session_dir="/tmp",
+                adam_id="1",
+                key_uri="skd://x/c0",
+                workers=2,
+            )
+        self.assertEqual(out, [b"A", b"B", b"C", b"D", b"E"])
+
     def test_validate_rejects_bad_subsample_sum(self):
         sample = video_hls.HlsSample(b"abc", ((1, 1),))
         with self.assertRaises(ValueError):
